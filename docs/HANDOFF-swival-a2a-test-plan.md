@@ -33,15 +33,18 @@ pattern as bb-nrepl-cli). Record results in `docs/RESULTS.md`.
 mkdir -p ~/tmp/a2a-scratch && cd ~/tmp/a2a-scratch && git init -q
 printf '(ns demo.core)\n(defn add [a b] (+ a b))\n' > core.clj && git add . && git commit -qm init
 
-# 2. Model id from oMLX
-curl -s 127.0.0.1:8123/v1/models | jq -r '.data[].id'
-export MODEL=Inkling-2-Mini-oQ4e-mtp          # adjust to exact id
+# 2. Model on oMLX (same settings as Frank's `swival ... --repl` sessions)
+curl -s 127.0.0.1:8123/v1/models | jq -r '.data[].id'   # should list the id below
+export MODEL=Inkling-2-Mini-oQ4e-mtp
 
 # 3. Token + server (localhost only, auth on)
+#    Token is also written to a 0600 file so a second terminal (T6, T9) can source it.
 export A2A_TOKEN=$(openssl rand -hex 24)
+(umask 077; echo "export A2A_TOKEN=$A2A_TOKEN" > ~/tmp/a2a-scratch/.a2a-token)
 swival --serve --serve-host 127.0.0.1 --serve-port 9100 \
   --serve-auth-token "$A2A_TOKEN" \
   --provider generic --base-url http://127.0.0.1:8123/v1 --model "$MODEL" \
+  --max-context-tokens 262144 \
   --base-dir ~/tmp/a2a-scratch --commands git,ls,cat,rg \
   2> ~/tmp/a2a-scratch/swival-serve.log &
 
@@ -49,20 +52,36 @@ swival --serve --serve-host 127.0.0.1 --serve-port 9100 \
 lsof -nP -iTCP:9100 -sTCP:LISTEN        # must show 127.0.0.1:9100, NOT *:9100
 ```
 
-Helper (paste into the shell):
+Helpers: save as `~/tmp/a2a-scratch/a2a-env.sh` and `source` it in every
+terminal you use (it also loads the token). `rpc` and `stream` need `EP`,
+which T0 sets; run T0 first.
 
 ```bash
+source ~/tmp/a2a-scratch/.a2a-token
 A2A=http://127.0.0.1:9100
 rpc() {  # rpc <Method> <params-json>
+  : "${EP:?EP not set: run T0 first}"
   curl -s "$EP" -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
     -H "Authorization: Bearer $A2A_TOKEN" \
-    -d "$(jq -nc --arg m "$1" --argjson p "$2" \
-          '{jsonrpc:"2.0",id:(now|tostring),method:$m,params:$p}')"
+    -d "$(jq -nc --arg m "$1" --argjson p "$2" --arg id "$(uuidgen)" \
+          '{jsonrpc:"2.0",id:$id,method:$m,params:$p}')"
+}
+stream() {  # stream <params-json>  -> raw SSE on stdout
+  : "${EP:?EP not set: run T0 first}"
+  curl -sN "$EP" -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
+    -H "Authorization: Bearer $A2A_TOKEN" \
+    -d "$(jq -nc --argjson p "$1" --arg id "$(uuidgen)" \
+          '{jsonrpc:"2.0",id:$id,method:"SendStreamingMessage",params:$p}')"
 }
 msg() {  # msg <text> [contextId]  -> SendMessage params
   jq -nc --arg t "$1" --arg c "${2:-}" --arg id "$(uuidgen)" \
     '{message:({role:"ROLE_USER",messageId:$id,parts:[{text:$t}]}
                + (if $c=="" then {} else {contextId:$c} end))}'
+}
+sse_task_id() {  # sse_task_id <file.sse>  -> first task id seen in the stream
+  sed -n 's/^data:[[:space:]]*//p' "$1" \
+    | jq -r '.result | (.task.id // .taskId // ([.. | objects | .taskId? // empty][0]) // empty)' \
+    2>/dev/null | head -1
 }
 ```
 
@@ -100,32 +119,33 @@ Expect: does not know 4217.
 
 ### T4 — Streaming
 ```bash
-curl -sN "$EP" -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
-  -H "Authorization: Bearer $A2A_TOKEN" \
-  -d "$(jq -nc --argjson p "$(msg 'Read core.clj and add a docstring to add. Show the diff.' "$CTX")" \
-        '{jsonrpc:"2.0",id:"s1",method:"SendStreamingMessage",params:$p}')" \
-  | tee t4.sse
+stream "$(msg 'Read core.clj and add a docstring to add. Show the diff.' "$CTX")" | tee t4.sse
 ```
 Record: event types and their JSON shapes (status update, artifact update, tool lifecycle, text chunks), heartbeat format (every 15 s, `idle` field), final event, how `taskId` is first revealed. Save `t4.sse` — it becomes the daemon's parser fixture.
 
 ### T5 — GetTask / ListTasks
 ```bash
-export TASK=$(grep -o '"taskId":"[^"]*"' t4.sse | head -1 | cut -d'"' -f4)
+export TASK=$(sse_task_id t4.sse); echo "$TASK"   # if empty, inspect t4.sse by hand
 rpc GetTask "{\"id\":\"$TASK\"}" | jq .
 rpc ListTasks "{\"contextId\":\"$CTX\"}" | jq .
 ```
 Record: param names actually accepted (`id` vs `taskId`), whether history is included, pagination fields.
 
 ### T6 — CancelTask mid-run
-Start a long streaming task (e.g. "list every file, then explain each one in detail") in terminal A; in terminal B:
+Terminal A, start a long streaming task (a fresh task, not T4's, which has already finished):
 ```bash
-time rpc CancelTask "{\"id\":\"$TASK\"}" | jq .
+stream "$(msg 'List every file, then explain each one in detail.' "$CTX")" | tee t6.sse
+```
+Terminal B (`source ~/tmp/a2a-scratch/a2a-env.sh`, `export EP=...` from T0), once `t6.sse` shows the task id:
+```bash
+export TASK6=$(sse_task_id ~/tmp/a2a-scratch/t6.sse); echo "$TASK6"
+time rpc CancelTask "{\"id\":\"$TASK6\"}" | jq .
 ```
 Record: time until the stream shows `canceled`; does a cancel during model generation (no tool call) wait for the whole generation?
 
 ### T7 — Disconnect semantics (decides the architecture)
 a) Start a streaming task, **Ctrl-C curl** after ~5 s, then `GetTask` → expect `canceled` (per docs).
-b) Start a **blocking** `SendMessage` with a long task, **Ctrl-C curl**, then `GetTask` repeatedly → does it keep running to `completed`, or get canceled?
+b) Start a **blocking** `SendMessage` with a long task, **Ctrl-C curl**, then poll → does it keep running to `completed`, or get canceled? The blocking call never returned a task id, so find it with `rpc ListTasks "{\"contextId\":\"$CTX\"}"` (newest task) and then `GetTask` it.
 c) Confirm there's no way to re-attach: try `SubscribeToTask` → expect method-not-found.
 
 Implication: if (b) keeps running, a daemon-less CLI can do `send --async` = fire blocking request in background + poll `GetTask`. If both cancel, the **daemon must own the HTTP connection** for any async use.
