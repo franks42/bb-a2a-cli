@@ -1,0 +1,51 @@
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 1, "max_turns": 250, "elapsed": 0.00011862488463521004, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_start", "tool": "run_command"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_finish", "tool": "run_command", "elapsed": 0.013548417016863823}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 2, "max_turns": 250, "elapsed": 0.9964157498907298, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_start", "tool": "read_file"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_finish", "tool": "read_file", "elapsed": 0.0003607089165598154}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 3, "max_turns": 250, "elapsed": 1.9186402498744428, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_start", "tool": "edit_file"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_finish", "tool": "edit_file", "elapsed": 0.008183541940525174}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 4, "max_turns": 250, "elapsed": 5.897740624845028, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_start", "tool": "run_command"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_finish", "tool": "run_command", "elapsed": 0.030543999979272485}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 5, "max_turns": 250, "elapsed": 6.861331958789378, "type": "progress"}}
+
+event: TaskArtifactUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "artifact": {"parts": [{"type": "text", "text": "Added the docstring to `add` in core.clj:\n\n```diff\n (ns demo.core)\n-(defn add [a b] (+ a b))\n+(defn add\n+  \"Returns the sum of a and b.\"\n+  [a b] (+ a b))\n```"}]}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "heartbeat", "idle": 15.0}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "a24f8be2-5087-4382-9c20-2859d1a0cc34", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "completed"}}
+

@@ -38,26 +38,34 @@ curl -s 127.0.0.1:8123/v1/models | jq -r '.data[].id'   # should list the id bel
 export MODEL=Inkling-2-Mini-oQ4e-mtp
 
 # 3. Token + server (localhost only, auth on)
-#    Token is also written to a 0600 file so a second terminal (T6, T9) can source it.
+#    Everything that isn't the agent's workspace (token, helpers, logs, test
+#    output) lives in ~/tmp/a2a-results, OUTSIDE the base dir: the agent
+#    searches the base dir, and allowlisted commands can read sibling dirs too.
+#    Token is in a 0600 file so a second terminal (T6, T9) can source it.
+mkdir -p ~/tmp/a2a-results
 export A2A_TOKEN=$(openssl rand -hex 24)
-(umask 077; echo "export A2A_TOKEN=$A2A_TOKEN" > ~/tmp/a2a-scratch/.a2a-token)
+(umask 077; echo "export A2A_TOKEN=$A2A_TOKEN" > ~/tmp/a2a-results/.a2a-token)
+#    `--commands git,ls,cat,rg` is broken in serve mode (Swival 1.9.7: every
+#    task fails with "'commands' must be ... a list"); use swival.toml instead.
+printf 'commands = ["git", "ls", "cat", "rg"]\n' > ~/tmp/a2a-scratch/swival.toml
+#    --no-history/--no-memory: otherwise .swival/HISTORY.md leaks between contexts (T3).
 swival --serve --serve-host 127.0.0.1 --serve-port 9100 \
   --serve-auth-token "$A2A_TOKEN" \
   --provider generic --base-url http://127.0.0.1:8123/v1 --model "$MODEL" \
   --max-context-tokens 262144 \
-  --base-dir ~/tmp/a2a-scratch --commands git,ls,cat,rg \
-  2> ~/tmp/a2a-scratch/swival-serve.log &
+  --base-dir ~/tmp/a2a-scratch --no-history --no-memory --no-continue \
+  > ~/tmp/a2a-results/swival-serve.log 2>&1 &
 
 # 4. Confirm the bind address
 lsof -nP -iTCP:9100 -sTCP:LISTEN        # must show 127.0.0.1:9100, NOT *:9100
 ```
 
-Helpers: save as `~/tmp/a2a-scratch/a2a-env.sh` and `source` it in every
-terminal you use (it also loads the token). `rpc` and `stream` need `EP`,
-which T0 sets; run T0 first.
+Helpers: save as `~/tmp/a2a-results/a2a-env.sh`, `cd ~/tmp/a2a-results`, and
+`source` it in every terminal you use (it also loads the token). `rpc` and
+`stream` need `EP`, which T0 sets; run T0 first.
 
 ```bash
-source ~/tmp/a2a-scratch/.a2a-token
+source ~/tmp/a2a-results/.a2a-token
 A2A=http://127.0.0.1:9100
 rpc() {  # rpc <Method> <params-json>
   : "${EP:?EP not set: run T0 first}"
@@ -80,7 +88,7 @@ msg() {  # msg <text> [contextId]  -> SendMessage params
 }
 sse_task_id() {  # sse_task_id <file.sse>  -> first task id seen in the stream
   sed -n 's/^data:[[:space:]]*//p' "$1" \
-    | jq -r '.result | (.task.id // .taskId // ([.. | objects | .taskId? // empty][0]) // empty)' \
+    | jq -r '(.result // .) | (.task.id // .taskId // ([.. | objects | .taskId? // empty][0]) // empty)' \
     2>/dev/null | head -1
 }
 ```
@@ -136,9 +144,9 @@ Terminal A, start a long streaming task (a fresh task, not T4's, which has alrea
 ```bash
 stream "$(msg 'List every file, then explain each one in detail.' "$CTX")" | tee t6.sse
 ```
-Terminal B (`source ~/tmp/a2a-scratch/a2a-env.sh`, `export EP=...` from T0), once `t6.sse` shows the task id:
+Terminal B (`source ~/tmp/a2a-results/a2a-env.sh`, `export EP=...` from T0), once `t6.sse` shows the task id:
 ```bash
-export TASK6=$(sse_task_id ~/tmp/a2a-scratch/t6.sse); echo "$TASK6"
+export TASK6=$(sse_task_id ~/tmp/a2a-results/t6.sse); echo "$TASK6"
 time rpc CancelTask "{\"id\":\"$TASK6\"}" | jq .
 ```
 Record: time until the stream shows `canceled`; does a cancel during model generation (no tool call) wait for the whole generation?

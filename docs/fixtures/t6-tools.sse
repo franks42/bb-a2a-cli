@@ -1,0 +1,30 @@
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 1, "max_turns": 250, "elapsed": 0.00012899981811642647, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_start", "tool": "run_command"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_finish", "tool": "run_command", "elapsed": 0.031930250115692616}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_start", "tool": "run_command"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "tool_finish", "tool": "run_command", "elapsed": 0.010618707863613963}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 2, "max_turns": 250, "elapsed": 2.5411921669729054, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"turn": 2, "cancelled": true, "type": "progress"}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "working"}, "metadata": {"type": "heartbeat", "idle": 15.0}}
+
+event: TaskStatusUpdateEvent
+data: {"taskId": "70b7d7ed-3951-4ec0-b9c3-366e015c60e5", "contextId": "c5853344-42f6-41ae-88c2-8754eda75118", "status": {"state": "canceled"}}
+
