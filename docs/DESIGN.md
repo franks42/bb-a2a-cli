@@ -1,0 +1,139 @@
+# bb-a2a-cli — design (v1, daemon-less)
+
+Based on the Swival test results in [RESULTS.md](RESULTS.md) (Answers, Implications).
+
+---
+
+## Shape
+
+- One bb CLI, `a2a`, no daemon. Each call is one or a few HTTP requests to the A2A server.
+- Named sessions map to a server `contextId`, stored in a local EDN file.
+- Blocking `SendMessage` by default; `--stream` uses `SendStreamingMessage` and prints progress
+  to stderr while it waits.
+- A daemon comes later, only if we need `tail` of a task started by an earlier call (no
+  `SubscribeToTask` in Swival, so only a process holding the SSE connection can see progress).
+
+## Commands
+
+| Command                       | A2A call(s)                         | Prints                                   |
+|-------------------------------|-------------------------------------|------------------------------------------|
+| `a2a card`                    | `GET /.well-known/agent-card.json`  | the card                                 |
+| `a2a send TEXT` (`-` = stdin) | `ListTasks` check, `SendMessage`    | the answer text                          |
+| `a2a send --stream TEXT`      | `SendStreamingMessage`              | progress on stderr, answer on stdout     |
+| `a2a tasks`                   | `ListTasks {contextId}`             | one line per task: id, state, first text |
+| `a2a task ID`                 | `GetTask {id}`                      | the task                                 |
+| `a2a cancel ID`               | `CancelTask {id}`                   | the state after the request              |
+| `a2a sessions`                | none (local file)                   | name → contextId, last task              |
+| `a2a forget NAME`             | none (local file)                   | removes the local mapping                |
+
+Common options:
+
+- `-s, --session NAME`: session name, default `default`. `--new` starts a fresh context under
+  that name.
+- `--url URL` (env `A2A_URL`, default `http://127.0.0.1:9100`). The RPC endpoint is read from
+  the agent card (`supportedInterfaces[0].url`), not assumed.
+- Token: `--token-file PATH`, else env `A2A_TOKEN`, else env `A2A_TOKEN_FILE` (a file holds the
+  bare token or an `export A2A_TOKEN=…` line). Never printed, never written to the state file.
+- `--edn`: print one EDN map instead of plain text (for scripts and coding agents).
+- `--timeout SECS`: HTTP timeout for `send`, default 900.
+
+## Output and exit codes
+
+- Plain mode: answer text on stdout; errors on stderr.
+- `--edn`: `{:session :context-id :task-id :state :text}`; errors as `{:error {:code :message}}`.
+
+| Exit | Meaning                                                              |
+|------|----------------------------------------------------------------------|
+| 0    | task `completed` (or a non-send command succeeded)                   |
+| 1    | usage, transport, auth, RPC or rate-limit error                      |
+| 2    | task ended `failed`, `canceled`, `rejected` or `input-required`      |
+| 3    | session lost: server no longer knows a context we used before        |
+
+## Behaviour from the test results
+
+- **Session lost (T8):** Swival silently accepts an unknown `contextId` as a new session. Before
+  sending on a session that has a recorded task, `send` runs `ListTasks`; an empty list means
+  the server restarted, so exit 3 and suggest `--new`.
+- **Timeout (T7b):** a blocking request that times out on our side keeps running on the
+  server. Say so and point at `a2a tasks`.
+- **Stream disconnect cancels (T7a):** Ctrl-C during `send --stream` cancels the task. Say so in
+  the help.
+- **Cancel (T6):** the state flips at once, but the model call finishes first; `cancel` prints
+  "cancel requested".
+- **Turn cap (T10):** `failed` with text after hitting the turn cap is resumable with another
+  `send` ("continue") in the same session. Exit 2, and the text is still printed.
+- **Rate limit (T9):** 60 RPC/min, HTTP 429 / `-32003`; report it plainly. `send` uses at most
+  two RPCs.
+
+## Files
+
+- `src/bb_a2a_cli/client.clj`: stateless A2A JSON-RPC client (card, rpc, SSE parser).
+- `src/bb_a2a_cli/sessions.clj`: session store at `~/.local/state/bb-a2a/sessions.edn`
+  (`$XDG_STATE_HOME` honoured), keyed by server URL, then session name.
+- `src/bb_a2a_cli/main.clj`: the CLI.
+- `test/`: unit tests on [fixtures/](fixtures/) and an integration test against a fake A2A
+  server (http-kit), so `bb test` needs no model.
+
+## Starting Swival per directory (proposal)
+
+One `swival --serve` has one base dir: every session on it works there, `swival.toml` comes from
+there, and nono confines the agent to it. So the directory is the security boundary and picks
+the server. Without `--base-dir`, Swival auto-detects the project root, so starting it in a
+subdirectory can widen access to the whole repo.
+
+- `a2a start [DIR]` (default: cwd) launches Swival detached, with cwd = DIR and
+  `--base-dir DIR`, plus the safe defaults: `127.0.0.1`, a free port, a fresh token in a 0600
+  file under the state dir (outside DIR), `--no-history --no-memory --no-continue`,
+  `--network provider-only`, log file under the state dir.
+- It records `{dir → url, port, pid, token-file, log}` in the state dir.
+- Other commands find the server from cwd: the recorded dir that is cwd or its nearest
+  ancestor (like `.nrepl-port` discovery). `--dir DIR` or `--url` overrides.
+- `a2a stop [DIR]`, `a2a servers` (with live/dead check by pid + card).
+- Model settings (provider, base URL, model, max context) from `~/.config/bb-a2a/config.edn`,
+  overridable by flags; extra Swival args after `--`.
+- Isolation (own checkout on a work branch) is the orchestrator's job, not `a2a`'s: Claude
+  knows which branch, task name and whether isolation is needed at all. `a2a start WS` just
+  takes the directory. A branch alone isn't enough: one directory has one checkout.
+  - Use a clone, not a `git worktree`: a worktree's `.git` points into the project's `.git`,
+    so nono would need write access there, and the agent could plant hooks or config that run
+    outside the sandbox later.
+  - Clone with `--no-local`: a plain local clone hard-links object files, so a sandboxed
+    write in the clone could alter the project's objects.
+  - Commit first: a clone sees commits only, not uncommitted changes.
+  - After Swival has worked in WS, don't run git *inside* WS outside the sandbox (e.g.
+    `git -C "$WS" status`): its `.git/config` is agent-written and can name commands git
+    will run (`core.fsmonitor`, hooks). Fetch from PROJ instead.
+  - Recipe (put in README):
+
+```bash
+PROJ=$PWD; WS=~/tmp/a2a-work/$(basename "$PROJ")-TASK
+git clone --no-local -b "$(git -C "$PROJ" branch --show-current)" "$PROJ" "$WS"
+git -C "$WS" switch -c swival/TASK
+a2a start "$WS"                      # ... a2a send ...; a2a stop "$WS"
+git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or drop
+```
+
+  - If the recipe gets repeated a lot, wrap it later as `a2a workspace` (a separate command,
+    so `start` stays simple).
+- Still no daemon of our own: Swival is the long-running process; `a2a` only starts and finds it.
+
+## Later
+
+- `send --async`: start a detached blocking request and return at once; poll with `tasks`.
+- Daemon owning SSE connections, for `tail` and background streaming.
+- Interactive REPL (`a2a repl`) like `nrepl-repl`.
+
+## Open questions
+
+- Command name: `a2a` (short) or `bb-a2a`?
+- Default output: plain text for humans with `--edn` opt-in (current plan), or EDN by default
+  like `nrepl-direct --output edn`?
+- Default session name `default` when `-s` is omitted, or require `-s`?
+- `send --async` in v1, or after the basics are in use?
+- Add `a2a start/stop/servers` with server lookup from cwd (see "Starting Swival per
+  directory")? Isolation stays a recipe the orchestrator runs (proposal), not an `a2a` flag?
+
+## Decisions
+
+- 2026-12-02 — Start daemon-less (RESULTS.md, Answer 6): blocking requests survive disconnect,
+  and there is no text streaming to lose.

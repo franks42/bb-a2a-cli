@@ -1,0 +1,13 @@
+{:paths ["src"]
+
+ ;; bbin install io.github.franks42/bb-a2a-cli   -> installs the `a2a` command
+ :bbin/bin {a2a {:main-opts ["-m" "bb-a2a-cli.main"]}}
+
+ :tasks
+ {a2a {:doc "A2A CLI: send, tasks, task, cancel, card, sessions, forget"
+       :requires ([bb-a2a-cli.main :as main])
+       :task (apply main/-main *command-line-args*)}
+
+  test {:doc "Run unit tests and an integration test against a fake A2A server"
+        :extra-paths ["test"]
+        :task (load-file "test/run_tests.clj")}}}
