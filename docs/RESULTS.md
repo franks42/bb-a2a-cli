@@ -46,6 +46,8 @@ Run 2026-12-01 on Frank's MacBook against the plan in
   `Internal error: 'commands' must be 'all', 'none', 'ask', or a list of command names, got 'git,ls,cat,rg'`.
   Serve mode passes the CLI string unsplit to `Session`.
   **Workaround:** `commands = ["git", "ls", "cat", "rg"]` in `<base-dir>/swival.toml`, no `--commands` flag.
+  **Fixed upstream** in `b93e586` ([Swival/swival#45](https://github.com/Swival/swival/issues/45)),
+  not yet released (latest is 1.9.7); keep the workaround until a release includes it.
 - Response: `result` **is the task** (no `result.task` / `result.message` wrapper):
   `{id, contextId, status: {state, message}, artifacts: [{parts}]}`.
 - State enum: lowercase strings — `working`, `completed`, `failed`, `canceled`, `input-required`.
@@ -245,8 +247,12 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
   - Draft for review: [swival-bug-report-commands.md](swival-bug-report-commands.md) (adds a
     second, verified bug: empty `--commands` fails open).
   - Filed: [Swival/swival#45](https://github.com/Swival/swival/issues/45) (2026-12-02).
+  - Resolved: fixed and closed the same day; see Decisions.
 
 ## Decisions
 
+- 2026-12-02 — `--commands` bug fixed upstream in `b93e586` ("Parse --commands once", closes
+  [#45](https://github.com/Swival/swival/issues/45)): one parser and one policy builder, empty
+  value is a usage error. Unreleased; switch the setup back to `--commands` after the next release.
 - 2026-12-01 — Installed nono and re-ran T11 with `--network provider-only` (T11b): closes the
   fetch and outside-base-dir gaps, so it becomes a default serve flag.

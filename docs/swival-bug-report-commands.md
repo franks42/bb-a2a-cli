@@ -182,3 +182,11 @@ def parse_commands_arg(value):
 - 2026-12-02 — Filed as [Swival/swival#45](https://github.com/Swival/swival/issues/45): short
   root-cause version ([swival-issue-commands.md](swival-issue-commands.md)), symptoms left out,
   one sentence flagging the security-sensitive case; offered details and a PR.
+- 2026-12-02 — **Fixed** by the maintainer in `b93e586` "Parse --commands once" (closed #45,
+  22:56 UTC). Matches the suggested fix: `parse_cli_commands` is the argparse `type=` for every
+  mode, an empty value is rejected ("can't be empty; pass --commands none"), the shared
+  `resolve_command_policy` replaces the CLI copy, and `tests/test_command_policy.py` was added.
+  Not yet released (latest is 1.9.7).
+- 2026-12-02 — Lesson: the maintainer first asked "what doesn't work as documented?". Lead with
+  the user-visible symptoms; the root-cause-only version needed a plain-language restatement
+  (by a third-party "unclaude" account) before it landed.

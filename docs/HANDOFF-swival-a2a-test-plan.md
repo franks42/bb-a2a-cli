@@ -47,6 +47,7 @@ export A2A_TOKEN=$(openssl rand -hex 24)
 (umask 077; echo "export A2A_TOKEN=$A2A_TOKEN" > ~/tmp/a2a-results/.a2a-token)
 #    `--commands git,ls,cat,rg` is broken in serve mode (Swival 1.9.7: every
 #    task fails with "'commands' must be ... a list"); use swival.toml instead.
+#    Fixed upstream in b93e586 (Swival/swival#45); unreleased as of 1.9.7.
 printf 'commands = ["git", "ls", "cat", "rg"]\n' > ~/tmp/a2a-scratch/swival.toml
 #    --no-history/--no-memory: otherwise .swival/HISTORY.md leaks between contexts (T3).
 swival --serve --serve-host 127.0.0.1 --serve-port 9100 \
