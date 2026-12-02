@@ -244,6 +244,7 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
   error; see T7.)
   - Draft for review: [swival-bug-report-commands.md](swival-bug-report-commands.md) (adds a
     second, verified bug: empty `--commands` fails open).
+  - Filed: [Swival/swival#45](https://github.com/Swival/swival/issues/45) (2026-12-02).
 
 ## Decisions
 

@@ -179,3 +179,6 @@ def parse_commands_arg(value):
 
 - 2026-12-02 — File as **one issue**: one root cause (duplicated, diverging parsing/policy code)
   with two symptoms; symptom B flagged as security-relevant.
+- 2026-12-02 — Filed as [Swival/swival#45](https://github.com/Swival/swival/issues/45): short
+  root-cause version ([swival-issue-commands.md](swival-issue-commands.md)), symptoms left out,
+  one sentence flagging the security-sensitive case; offered details and a PR.
