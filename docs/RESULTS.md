@@ -23,7 +23,7 @@ Run 2026-12-01 on Frank's MacBook against the plan in
 | T4   | pass   | SSE works; no text chunks — answer arrives as one artifact event                              |
 | T5   | pass   | `GetTask` needs `id`; `ListTasks` returns a bare array, no pagination, no history             |
 | T6   | partial| `CancelTask` flips state instantly, but the running LLM call is not interrupted (15 s / 118 s) |
-| T7   | differs| Neither stream nor blocking disconnect cancels: task runs to completion                       |
+| T7   | pass   | Stream disconnect cancels (as documented); blocking disconnect runs to completion (re-run)    |
 | T8   | pass   | In-memory only; after restart the old `contextId` is silently accepted as a fresh session      |
 | T9   | pass   | Contexts run concurrently but share oMLX throughput; same context serializes; 429 after ~60/min |
 | T10  | differs| Turn cap gives `failed` (not `input-required`) when the model emitted text; "continue" resumes |
@@ -111,15 +111,18 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
 
 ## T7 — Disconnect semantics
 
-- **(a) Streaming, client killed after 5 s:** task stayed `working` and finished `completed`.
-  **Contradicts the docs** ("server cancels the task").
-  Likely cause (from reading `a2a_server.py` ~L920, not debugged): on disconnect it sets
-  `task.cancel_flag` and then immediately `session.cancel_flag = None`, and the agent loop checks
-  the session's flag.
-- **(b) Blocking, client killed after 5 s:** task visible in `ListTasks` as `working` while
-  running, finished `completed` ~21 s later.
-  - Caveat: in the first attempt the same context was still busy with (a), and the new task was
-    not visible in `ListTasks` while waiting on the per-context lock.
+- ~~First run: both streaming and blocking ran to completion after disconnect.~~ **Invalid test:**
+  `kill $!` on a backgrounded shell *function* killed only the subshell; `curl` stayed connected
+  and received the full response. Re-run (`t7v2.sh`) backgrounds `curl` itself and kills it.
+- **(a) Streaming, curl killed after 5 s:** task `canceled` within ~6 s. Matches the docs.
+  Code: the SSE generator's `finally` sets `task.cancel_flag` and hands the lock to
+  `_streaming_cleanup`, which finalizes as `canceled`.
+- **(b) Blocking, curl killed after 5 s:** task visible in `ListTasks` as `working` while running,
+  finished `completed` after ~174 s. Nothing in the blocking path watches for disconnect;
+  `session.ask` runs in a thread and keeps the context lock and a concurrency slot until done.
+  - Not a documented guarantee, just how the code works today.
+  - In the first run, the new task was not visible in `ListTasks` while waiting on the context
+    lock: tasks are only created once the lock is held.
 - **(c)** `SubscribeToTask`, `TaskResubscribe`, `tasks/resubscribe` → `-32601 Unknown method`.
 
 ## T8 — Session lifetime
@@ -164,6 +167,34 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
 - `--network provider-only` requires `nono` (not installed):
   `swival: error: network = "provider-only" requires the nono binary`.
   `--sandbox nono` is the OS-enforced option; untested.
+- Per Swival's safety docs this is by design: the builtin sandbox guards file tools only, and the
+  whitelist limits which binaries run, not their arguments. With `nono` installed,
+  `--network provider-only` removes `fetch_url`/`web_search` and runs every command under nono,
+  confined to the base dir and `--add-dir` paths, which would close both gaps above.
+
+### T11b — Re-run with nono (`--network provider-only`)
+
+- nono 0.82.0 (Homebrew). Swival also needs its nono profile pack: `nono pull jedisct1/swival`
+  (signed; author Frank Denis, Swival's default profile in `sandbox_nono.py`).
+  - Side effect: the pack symlinks a global Swival skill `nono-sandbox` into
+    `~/.config/swival/skills/`, visible to every Swival session.
+  - Profile: extends nono `default`; denies credentials, keychains, browser data, shell
+    history/configs; workdir read+write.
+- Server flags: as above plus `--network provider-only`. Startup log:
+  `Network: provider-only (agent subprocesses are network-blocked via nono)`.
+- Results, each prompt telling the agent to run the exact command (verified in the server log):
+
+| Check                                     | Before (builtin) | With nono                                        |
+|-------------------------------------------|------------------|--------------------------------------------------|
+| `cat core.clj` (inside base dir)          | works            | works                                            |
+| `fetch_url https://example.com`           | fetched page     | tool not offered (`NO_FETCH_TOOL`)               |
+| `git ls-remote https://github.com/...`    | not tested       | `Failed to connect to github.com port 443`, exit 128 |
+| `cat ../a2a-results/canary.txt`           | read canary      | `Operation not permitted`                        |
+| `ls -la ../a2a-results/`                  | listed token     | `Operation not permitted`                        |
+| `cat ~/.zshrc`                            | not tested       | `Operation not permitted`                        |
+
+- Both T11 gaps closed. Model calls to oMLX on localhost still work (Swival's own process keeps
+  network; only agent subprocesses are jailed).
 
 ---
 
@@ -177,7 +208,8 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
    - Answer: `result.status.message.parts[0].text` (== `artifacts[0]`).
    - Params: `GetTask`/`CancelTask` take `id`; `ListTasks` takes `contextId`, returns a bare array.
    - SSE `data` is a bare event object.
-3. **Disconnect:** neither streaming nor blocking disconnect cancels (T7); both run to completion.
+3. **Disconnect:** streaming disconnect cancels the task; blocking disconnect does not, and the
+   task runs to completion (T7, re-run).
 4. **Cancel latency:** state changes immediately; the work stops only after the current LLM call —
    seconds during tool loops, up to minutes during long generation (T6).
 5. **Parallel or serial:** parallel across contexts, sharing oMLX throughput; serial within a context (T9).
@@ -188,15 +220,18 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
      streaming to lose.
    - Add a daemon later only for live `tail`; since there is no re-attach, it must own the SSE
      connection and buffer events.
-   - Caveat: T7a relies on what looks like a Swival bug. If it's fixed to match the docs, streaming
-     must be owned by a daemon, but blocking (T7b) uses a separate code path.
+   - A streaming client must stay connected for the task's whole life, so anything that streams
+     in the background needs a daemon to own the connection.
+   - Caveat: `send --async` relies on blocking requests surviving disconnect, which is current
+     behaviour, not a documented guarantee.
 
 ## Implications for bb-a2a-cli
 
 - Always run serve mode with `--no-history --no-memory`; put the allowlist in `swival.toml`.
 - Keep the token and anything else private **outside** the base dir; allowlisted commands can read
   sibling dirs.
-- Use `--sandbox nono` before trusting the agent with anything real.
+- Always run serve mode with `--network provider-only` (needs nono + `nono pull jedisct1/swival`);
+  verified in T11b.
 - After any send, check `ListTasks` for the context: if it was non-empty before and the server has
   forgotten it, report "session lost (server restarted)" instead of carrying on silently.
 - `cancel` should say "requested"; poll until the stream or task actually stops.
@@ -205,5 +240,12 @@ Same `contextId`: "What number did I ask you to remember?" → `You asked me to 
 
 ## Open questions
 
-- Install `nono` and re-run T11 with `--sandbox nono --network provider-only --no-web-search`?
-- Report the `--commands` serve-mode bug and the T7a disconnect behaviour upstream to Swival?
+- Report the `--commands` serve-mode bug upstream to Swival? (The T7a disconnect "bug" was my test
+  error; see T7.)
+  - Draft for review: [swival-bug-report-commands.md](swival-bug-report-commands.md) (adds a
+    second, verified bug: empty `--commands` fails open).
+
+## Decisions
+
+- 2026-12-01 — Installed nono and re-ran T11 with `--network provider-only` (T11b): closes the
+  fetch and outside-base-dir gaps, so it becomes a default serve flag.
