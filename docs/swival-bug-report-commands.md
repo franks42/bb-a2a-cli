@@ -1,14 +1,43 @@
-# Swival bug report: `--commands` allowlist
+# Swival bug report: `--commands` list parsing differs between code paths
 
-Draft for upstream (github.com/Swival/swival). Two related bugs in how the comma-separated
-`--commands` value is handled. Found while testing `swival --serve` for an A2A client.
+Draft for upstream (github.com/Swival/swival). One bug: the comma-separated `--commands` value
+is turned into a command policy by **different code in different modes**, and the copies
+disagree. That produces two unexpected behaviours, one of them security-relevant. Found while
+testing `swival --serve` for an A2A client.
+
+**Suggested title:** `--commands` list parsing: not applied in serve/ACP mode, empty allowlist
+fails open in CLI mode
 
 - Swival 1.9.7 (Homebrew), `master` at `ed807d6`; macOS, Python 3.14.
-- Model: local OpenAI-compatible server (`--provider generic`); the bugs don't depend on the model.
+- Model: local OpenAI-compatible server (`--provider generic`); the bug doesn't depend on the model.
 
 ---
 
-## Bug 1 — `--commands a,b,c` breaks every task in `--serve` mode
+## Root cause — one setting, two parsers
+
+The same `--commands` value goes through two separate implementations depending on the mode:
+
+| Mode          | Where `--commands` becomes a policy                                   | Comma string handling                       |
+|---------------|-----------------------------------------------------------------------|---------------------------------------------|
+| CLI / REPL    | `agent.py:10418-10458` (own copy of the policy logic)                 | split inline; empty result → **unrestricted** |
+| Serve, ACP    | `config.py:1277` passes the raw value → `Session.__init__`, `session.py:541-569` | not split at all → `ConfigError` per task   |
+| `swival.toml` | list goes straight to `Session`                                       | n/a (already a list) — works                |
+
+`agent.py:10418-10458` and `session.py:541-569` are two copies of the same "commands value →
+`CommandPolicy`" logic, and they have drifted apart:
+
+- The `Session` copy never learned to split a comma string (symptom A).
+- The CLI copy treats an empty split result as "no restriction" (symptom B); the `Session` copy
+  treats an empty list as "allow nothing".
+
+**The point of this report:** the user-facing contract of `--commands` should not depend on the
+mode it's used in. All paths (CLI, serve, ACP, and config files) should go through **one**
+parser and **one** policy builder, so the same input always yields the same policy. Fixing each
+symptom in place would leave the two copies free to drift again.
+
+---
+
+## Symptom A — `--commands a,b,c` breaks every task in `--serve` mode
 
 ### Summary
 
@@ -46,7 +75,7 @@ Task completes; agent may run only `git`, `ls`, `cat`, `rg`.
     "text": "Internal error: 'commands' must be 'all', 'none', 'ask', or a list of command names, got 'git,ls,cat,rg'"}]}}}}
 ```
 
-### Cause
+### Where
 
 - CLI path splits the string: `swival/agent.py:10446-10448`
   (`cmd_list = sorted(c.strip() for c in cmds.split(",") if c.strip())`).
@@ -57,6 +86,8 @@ Task completes; agent may run only `git`, `ls`, `cat`, `rg`.
   shows up per task rather than at startup.
 - ACP mode uses the same `args_to_session_kwargs()` path, so it is probably affected too
   (not tested).
+- Side note: in serve mode `--commands ""` should hit the same `ConfigError`, i.e. fail
+  closed (from reading the code, not tested), unlike CLI mode (symptom B).
 
 ### Workaround
 
@@ -68,7 +99,7 @@ commands = ["git", "ls", "cat", "rg"]
 
 ---
 
-## Bug 2 — empty `--commands` allowlist fails open (CLI mode)
+## Symptom B — empty `--commands` allowlist fails open in CLI mode (security-relevant)
 
 ### Summary
 
@@ -99,18 +130,23 @@ An empty allowlist either allows nothing (like `none`) or is rejected as a usage
 | `","`        | `<username>` — `whoami` ran                            |
 | `ls`         | `error: command 'whoami' is not in the allowed list.`  |
 
-### Cause
+### Where
 
 `swival/agent.py:10449-10458`: when the split list is empty, the `else` branch sets
 `commands_unrestricted = True` and `CommandPolicy("full")`.
 
-(`Session` itself is fine here: an empty `list` gives an allowlist with nothing in it.)
+The `Session` copy of the same logic behaves differently: an empty `list` gives an allowlist
+with nothing in it. Same input, opposite outcome, depending on the code path.
 
 ---
 
 ## Suggested fix
 
-Parse the string once, in one place, and use the result in both paths:
+Make every code path use the same parsing and policy code, so `--commands` behaves the same in
+CLI, REPL, serve and ACP modes and in config files.
+
+1. **One parser** that turns the raw value (CLI string or config list) into a canonical value,
+   and rejects an empty allowlist:
 
 ```python
 # config.py (sketch)
@@ -123,15 +159,23 @@ def parse_commands_arg(value):
     return names
 ```
 
-- Call it from `args_to_session_kwargs()` for `"commands"` (fixes bug 1 for serve and ACP).
-- Use it in the CLI branch in `agent.py` instead of the inline split, removing the fail-open
-  `else` (fixes bug 2).
-- Tests: serve-mode `SendMessage` with `--commands a,b` completes; `--commands ""` and `","`
-  are rejected.
+2. **Call it once, at argument/config resolution**, before the value reaches either the CLI
+   loop or `args_to_session_kwargs()`. That fixes symptom A for serve and ACP.
+3. **One policy builder:** move the "canonical value → `CommandPolicy`" logic into a single
+   function used by both `Session.__init__` and the CLI path, and delete the duplicate in
+   `agent.py:10418-10458`. That removes the fail-open `else` (symptom B) and stops the copies
+   from drifting again.
+4. **Tests** that run the same inputs through every mode and assert the same policy:
+   - `"git,ls"` → allowlist `{git, ls}` in CLI, serve and ACP.
+   - `""` and `","` → usage error in every mode.
+   - `"all"`, `"none"`, `"ask"` and a config-file list → same policy in every mode.
 
 ## Open questions
 
-- File as one issue or two? They share a fix, but bug 2 is a security-relevant fail-open and may
-  deserve its own title.
 - Include the A2A notes from our testing (e.g. `--network provider-only` closing the builtin
-  sandbox gaps) or keep the report to these two bugs?
+  sandbox gaps) or keep the report to this one issue?
+
+## Decisions
+
+- 2026-12-02 — File as **one issue**: one root cause (duplicated, diverging parsing/policy code)
+  with two symptoms; symptom B flagged as security-relevant.
