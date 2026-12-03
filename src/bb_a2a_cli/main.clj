@@ -202,33 +202,38 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
         name (:session opts)
         server (:server conn)
         known (when-not (:new opts) (sessions/lookup (sessions/load-all) server name))
-        ctx (:context-id known)
         _ (check-session-alive! opts conn name known)
-        recorded? (atom false)
+        ;; A new session gets a client-generated contextId, recorded *before* sending, so
+        ;; `a2a tasks -s NAME` can see a long task while it runs, and a timeout or Ctrl-C
+        ;; still leaves a usable session. Swival accepts an unknown contextId as a new
+        ;; session (RESULTS T8).
+        ctx (or (:context-id known) (str (random-uuid)))
         remember! (fn [context-id task-id]
                     (when context-id
-                      (sessions/update! sessions/record server name context-id task-id)
-                      (reset! recorded? true)))
+                      (sessions/update! sessions/record server name context-id task-id)))
+        _ (remember! ctx nil)
+        task-seen? (atom false)
         result (try
                  (if (:stream opts)
                    (let [show (if (:quiet opts) (constantly nil) (progress-printer))]
                      (client/stream-message
                       conn text ctx
                       (fn [ev]
-                        ;; Record the context early, so Ctrl-C still leaves a usable session.
-                        (when-not @recorded?
-                          (remember! (:contextId ev) (or (:taskId ev) (:id ev))))
+                        ;; Record the task id as soon as it shows up.
+                        (when-let [tid (and (not @task-seen?) (or (:taskId ev) (:id ev)))]
+                          (reset! task-seen? true)
+                          (remember! (or (:contextId ev) ctx) tid))
                         (show ev))))
                    (client/task-summary (client/send-message conn text ctx)))
                  (catch clojure.lang.ExceptionInfo e
                    (if (= :timeout (:code (ex-data e)))
                      (fail! opts :timeout
                             (str "timed out after " (:timeout opts) "s; the task keeps running on the server."
-                                 (if ctx
-                                   (str " Check it with: a2a tasks -s " name)
-                                   " (new session, so its contextId is unknown here)"))
+                                 " Check it with: a2a tasks -s " name)
                             {:session name :context-id ctx})
                      (throw e))))]
+    (when (and (:context-id result) (not= ctx (:context-id result)))
+      (eprintln (str "a2a: note: server used contextId " (:context-id result) " instead of ours; recorded it")))
     (remember! (:context-id result) (:task-id result))
     (if (:edn opts)
       (emit-edn (assoc result :session name))

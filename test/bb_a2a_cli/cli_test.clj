@@ -1,6 +1,7 @@
 (ns bb-a2a-cli.cli-test
   "Runs the CLI against a fake A2A server that mimics Swival 1.9.7 (docs/RESULTS.md)."
-  (:require [bb-a2a-cli.main :as main]
+  (:require [bb-a2a-cli.client :as client]
+            [bb-a2a-cli.main :as main]
             [bb-a2a-cli.servers :as servers]
             [bb-a2a-cli.sessions :as sessions]
             [babashka.fs :as fs]
@@ -138,6 +139,33 @@
     (is (re-find #"→ read_file" (:err r)))
     (is (re-find #"■ completed" (:err r))))
   (is (= "echo: more (prior 1)" (:text (edn-out (a2a "send" "--stream" "-q" "-s" "st" "--edn" "more"))))))
+
+(deftest client-generated-context-recorded-before-send
+  (reset! store {})
+  (let [orig-send client/send-message
+        orig-stream client/stream-message
+        seen (atom [])
+        peek-state (fn [ctx]
+                     (swap! seen conj {:sent ctx
+                                       :recorded (:context-id (sessions/lookup (sessions/load-all)
+                                                                               (str "http://127.0.0.1:" @port)
+                                                                               "pre"))}))]
+    (with-redefs [client/send-message (fn [conn text ctx] (peek-state ctx) (orig-send conn text ctx))
+                  client/stream-message (fn [conn text ctx f] (peek-state ctx) (orig-stream conn text ctx f))]
+      (let [r1 (a2a "send" "-s" "pre" "--new" "--edn" "one")
+            r2 (a2a "send" "-s" "pre" "--edn" "two")
+            r3 (a2a "send" "-s" "pre" "--new" "--stream" "-q" "--edn" "three")]
+        (is (every? #(= 0 (:exit %)) [r1 r2 r3]))
+        (testing "a context id is sent even for --new, and is already in the state file"
+          (is (every? #(and (:sent %) (= (:sent %) (:recorded %))) @seen) (pr-str @seen)))
+        (testing "the server kept our id; the second send reused it; --new made another"
+          (let [[a b c] (map :sent @seen)]
+            (is (= a (:context-id (edn-out r1))))
+            (is (= a b))
+            (is (not= a c))))
+        (testing "after the reply the task id is recorded too"
+          (is (= (:task-id (edn-out r3))
+                 (:last-task-id (sessions/lookup (sessions/load-all) (str "http://127.0.0.1:" @port) "pre")))))))))
 
 (deftest failed-task-exits-2
   (reset! store {})

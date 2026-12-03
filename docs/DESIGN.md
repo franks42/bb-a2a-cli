@@ -61,6 +61,10 @@ Common options:
   the server restarted, so exit 3 and suggest `--new`.
 - **Timeout (T7b):** a blocking request that times out on our side keeps running on the
   server. Say so and point at `a2a tasks`.
+- **Client-generated `contextId`:** a new session gets a `contextId` made by `a2a` and recorded
+  *before* the request is sent (Swival accepts unknown ids as new sessions, T8). So
+  `a2a tasks -s NAME` sees a long task while it runs, and a timeout or Ctrl-C still leaves a
+  usable session. If a server answers with a different id, `a2a` records that one and says so.
 - **Stream disconnect cancels (T7a):** Ctrl-C during `send --stream` cancels the task. Say so in
   the help.
 - **Cancel (T6):** the state flips at once, but the model call finishes first; `cancel` prints
@@ -130,7 +134,8 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
 
 ## Later
 
-- `send --async`: start a detached blocking request and return at once; poll with `tasks`.
+- `send --async`: start a detached blocking request and return at once; poll with `tasks`
+  (the client-generated `contextId` makes the task findable from the start).
 - Daemon owning SSE connections, for `tail` and background streaming.
 - Interactive REPL (`a2a repl`) like `nrepl-repl`.
 
@@ -143,6 +148,14 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
 - `send --async` in v1, or after the basics are in use?
 - Isolation stays a recipe the orchestrator runs (proposal), not an `a2a` flag?
 - Ask Swival to accept the serve token from an env var or file (so it's not in `ps`)?
+- Brief the worker: `a2a send --new` prepends a short brief built from the server record
+  (base dir, allowed commands, network policy, "no human: don't ask, finish with an answer",
+  where to write output, don't commit). Alternative: a generated skill passed via
+  `--skills-dir` from the state dir. Plus an `a2a` skill for Claude (the orchestrator).
+  - The real nono policy is readable: sandboxed children get `NONO_CAP_FILE` (JSON: fs grants,
+    `net_blocked`, allowed domains/commands), and `nono why --self --path P --op read|write`
+    or `--host H --port N` answers ALLOWED/DENIED with the reason. `a2a start` could build the
+    brief from it.
 
 ## Decisions
 
@@ -150,3 +163,5 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
   and there is no text streaming to lose.
 - 2026-12-02 — Build `a2a start/stop/ls`, one server per work dir, found from cwd: the dir is the
   sandbox boundary, so it should pick the server. `ls`, not `servers`/`list` (Frank: either).
+- 2026-12-02 — Generate the `contextId` client-side and record it before sending: a long
+  blocking review was invisible to `a2a tasks` until it finished.
