@@ -1,7 +1,9 @@
 (ns bb-a2a-cli.main
   "a2a — CLI for A2A agents (first target: swival --serve). See docs/DESIGN.md."
   (:require [babashka.cli :as cli]
+            [babashka.fs :as fs]
             [bb-a2a-cli.client :as client]
+            [bb-a2a-cli.servers :as servers]
             [bb-a2a-cli.sessions :as sessions]
             [cheshire.core :as json]
             [clojure.pprint :as pp]
@@ -10,7 +12,12 @@
 (def usage
   "Usage: a2a <command> [options]
 
-Commands:
+Server commands (one swival --serve per work directory):
+  start [DIR] [-- SWIVAL-ARGS]  Start swival in DIR (default: cwd) with safe defaults
+  stop [DIR]           Stop the server for DIR (default: the one cwd belongs to)
+  ls                   List started servers and whether they're alive
+
+Session commands:
   send TEXT | -        Send a message in a session (- reads stdin); prints the answer
   tasks                List tasks of the session's context
   task ID              Show one task
@@ -25,10 +32,16 @@ Options:
       --new            send: start a fresh context under this session name
       --stream         send: stream progress to stderr (Ctrl-C cancels the task)
       --edn            Print EDN instead of plain text
-      --url URL        Server base URL (env A2A_URL, default http://127.0.0.1:9100)
-      --token-file F   File with the bearer token; else env A2A_TOKEN, else env A2A_TOKEN_FILE
+      --dir DIR        Use the server started for DIR
+      --url URL        Use the server at URL
+      --token-file F   With --url: file with the bearer token (else env A2A_TOKEN / A2A_TOKEN_FILE)
+      --model M, --base-url U, --provider P, --network N
+                       start: model settings (defaults from ~/.config/bb-a2a/config.edn)
       --timeout SECS   HTTP timeout for send (default 900); the task keeps running after it
   -q, --quiet          send --stream: no progress output
+
+Which server: --url, else --dir, else env A2A_URL, else the server started for cwd
+(or its nearest parent dir), else http://127.0.0.1:9100.
 
 Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (server restarted).")
 
@@ -39,13 +52,19 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
    :edn {:coerce :boolean}
    :quiet {:alias :q :coerce :boolean}
    :url {}
+   :dir {}
+   :model {}
+   :base-url {}
+   :provider {}
+   :network {}
    :token-file {}
    :timeout {:coerce :long :default 900}
    :help {:alias :h :coerce :boolean}})
 
 (defn parse-args
   "Options may appear anywhere (babashka.cli stops at the first positional);
-  everything after `--` is positional. Returns {:opts :args}."
+  everything after `--` is positional, and also kept apart as (:after-dashdash opts)
+  for `start`, which passes it to swival. Returns {:opts :args}."
   [argv]
   (let [[before after] (split-with #(not= "--" %) argv)
         no-defaults (update-vals spec #(dissoc % :default))
@@ -54,7 +73,8 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
       (let [{o :opts a :args} (cli/parse-args argv {:spec no-defaults})
             opts (merge opts o)]
         (if (empty? a)
-          {:opts (merge defaults opts) :args (into pos (rest after))}
+          {:opts (assoc (merge defaults opts) :after-dashdash (vec (rest after)))
+           :args (into pos (rest after))}
           (recur (rest a) opts (conj pos (first a))))))))
 
 ;; -----------------------------------------------------------------------------
@@ -97,18 +117,43 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
       (not-empty (System/getenv "A2A_TOKEN"))
       (some-> (not-empty (System/getenv "A2A_TOKEN_FILE")) read-token-file)))
 
-(defn server-url [opts]
-  (str/replace (or (:url opts) (not-empty (System/getenv "A2A_URL")) "http://127.0.0.1:9100")
-               #"/+$" ""))
+(def default-url "http://127.0.0.1:9100")
+
+(defn- strip-slash [u] (str/replace u #"/+$" ""))
+
+(defn resolve-server
+  "Which server to talk to. Returns {:key :url :token}; :key names the server in the
+  session store (the work dir for servers we started, so sessions survive a restart
+  on a new port and the session-lost check still fires)."
+  [opts]
+  (let [managed (fn [[dir rec]]
+                  {:key dir :url (:url rec) :dir dir
+                   :token (some-> (:token-file rec) servers/read-token)})
+        by-url (fn [u] {:key (strip-slash u) :url (strip-slash u) :token (resolve-token opts)})
+        all (delay (servers/load-all))]
+    (cond
+      (:url opts) (by-url (:url opts))
+      (:dir opts) (or (some-> (servers/find-for-dir @all (:dir opts)) managed)
+                      (throw (ex-info (str "no server started for " (:dir opts) "; run: a2a start " (:dir opts))
+                                      {::usage true})))
+      (not-empty (System/getenv "A2A_URL")) (by-url (System/getenv "A2A_URL"))
+      :else (or (some-> (servers/find-for-dir @all (str (fs/cwd))) managed)
+                (assoc (by-url default-url) :fallback? true)))))
 
 (defn connect
   "Resolve the RPC endpoint from the agent card. Returns a conn map."
   [opts]
-  (let [url (server-url opts)
-        card (client/fetch-card url)]
-    {:server url
+  (let [{:keys [key url token fallback?]} (resolve-server opts)
+        card (try (client/fetch-card url)
+                  (catch clojure.lang.ExceptionInfo e
+                    (if (and fallback? (= :connect (:code (ex-data e))))
+                      (throw (ex-info (str "no server started for " (fs/cwd) " (a2a start), and nothing at "
+                                           url " (" (ex-message e) ")")
+                                      (assoc (ex-data e) :message nil)))
+                      (throw e))))]
+    {:server key
      :endpoint (client/card-endpoint card)
-     :token (resolve-token opts)
+     :token token
      :timeout-ms (* 1000 (:timeout opts 900))}))
 
 ;; -----------------------------------------------------------------------------
@@ -228,13 +273,13 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
       (println (str "cancel requested (state: " state "); the current model call finishes first")))))
 
 (defn cmd-card [opts _]
-  (let [card (client/fetch-card (server-url opts))]
+  (let [card (client/fetch-card (:url (resolve-server opts)))]
     (if (:edn opts)
       (emit-edn card)
       (println (json/generate-string card {:pretty true})))))
 
 (defn cmd-sessions [opts _]
-  (let [server (server-url opts)
+  (let [server (:key (resolve-server opts))
         m (get (sessions/load-all) server)]
     (if (:edn opts)
       (emit-edn (or m {}))
@@ -245,12 +290,60 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
 
 (defn cmd-forget [opts args]
   (let [name (or (first args) (fail! opts :usage "forget needs a session NAME"))]
-    (sessions/update! sessions/forget (server-url opts) name)
+    (sessions/update! sessions/forget (:key (resolve-server opts)) name)
     (when-not (:edn opts) (println (str "forgot session '" name "' (the server keeps it until its TTL)")))))
+
+;; -----------------------------------------------------------------------------
+;; Server commands
+;; -----------------------------------------------------------------------------
+
+(defn- public-record
+  "Server record for output: no token file path, it's nobody's business."
+  [dir rec]
+  (-> rec (dissoc :token-file) (assoc :dir dir)))
+
+(defn cmd-start [opts args]
+  (let [extra (:after-dashdash opts)
+        dirs (drop-last (count extra) args)
+        _ (when (next dirs) (fail! opts :usage "start takes one DIR; swival args go after --"))
+        dir (or (first dirs) (str (fs/cwd)))
+        cfg (merge (servers/load-config)
+                   (select-keys opts [:model :base-url :provider :network]))
+        cfg (update cfg :extra-args into extra)
+        {:keys [dir record already?]} (servers/start! dir cfg)]
+    (if (:edn opts)
+      (emit-edn (assoc (public-record dir record) :already-running already?))
+      (println (str (if already? "already running: " "started: ") dir "\n"
+                    "  url " (:url record) "  pid " (:pid record) "  model " (:model record) "\n"
+                    "  log " (:log record))))))
+
+(defn- managed-dir!
+  "Recorded server dir for --dir / DIR / cwd."
+  [opts args]
+  (let [d (or (first args) (:dir opts) (str (fs/cwd)))]
+    (or (first (servers/find-for-dir (servers/load-all) d))
+        (fail! opts :usage (str "no server started for " (servers/canonical d))))))
+
+(defn cmd-stop [opts args]
+  (let [{:keys [dir outcome]} (servers/stop! (managed-dir! opts args))]
+    (if (:edn opts)
+      (emit-edn {:dir dir :outcome outcome})
+      (println (str outcome ": " dir)))))
+
+(defn cmd-ls [opts _]
+  (let [rows (for [[dir rec] (sort-by key (servers/load-all))]
+               (assoc (public-record dir rec) :status (servers/status rec)))]
+    (if (:edn opts)
+      (emit-edn (vec rows))
+      (if (empty? rows)
+        (println "no servers started (a2a start [DIR])")
+        (doseq [{:keys [dir url pid status model]} rows]
+          (println (format "%-14s %s  pid %-6s %s  %s" status url pid model dir)))))))
 
 (def commands
   {"send" cmd-send "tasks" cmd-tasks "task" cmd-task "cancel" cmd-cancel
-   "card" cmd-card "sessions" cmd-sessions "forget" cmd-forget})
+   "card" cmd-card "sessions" cmd-sessions "forget" cmd-forget
+   "start" cmd-start "stop" cmd-stop "ls" cmd-ls})
 
 (defn run
   "Run the CLI on ARGS. Returns the exit code instead of exiting."
@@ -267,12 +360,11 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
       (let [d (ex-data e)]
         (cond
           (::exit d) (::exit d)
-          (client/error? e)
+          :else
           (do (if (some #{"--edn"} args)
-                (emit-edn {:error (select-keys d [:code :message])})
-                (eprintln (str "a2a: " (:message d))))
-              1)
-          :else (do (eprintln (str "a2a: " (ex-message e))) 1))))))
+                (emit-edn {:error {:code (or (:code d) :error) :message (ex-message e)}})
+                (eprintln (str "a2a: " (ex-message e))))
+              1))))))
 
 (defn -main [& args]
   (let [code (run args)]

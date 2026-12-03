@@ -25,15 +25,20 @@ Based on the Swival test results in [RESULTS.md](RESULTS.md) (Answers, Implicati
 | `a2a cancel ID`               | `CancelTask {id}`                   | the state after the request              |
 | `a2a sessions`                | none (local file)                   | name → contextId, last task              |
 | `a2a forget NAME`             | none (local file)                   | removes the local mapping                |
+| `a2a start [DIR] [-- ARGS]`   | launches `swival --serve` in DIR    | url, pid, model, log                     |
+| `a2a stop [DIR]`              | stops the server for DIR / cwd      | outcome                                  |
+| `a2a ls`                      | card check per started server       | status, url, pid, model, dir             |
 
 Common options:
 
 - `-s, --session NAME`: session name, default `default`. `--new` starts a fresh context under
   that name.
-- `--url URL` (env `A2A_URL`, default `http://127.0.0.1:9100`). The RPC endpoint is read from
-  the agent card (`supportedInterfaces[0].url`), not assumed.
-- Token: `--token-file PATH`, else env `A2A_TOKEN`, else env `A2A_TOKEN_FILE` (a file holds the
-  bare token or an `export A2A_TOKEN=…` line). Never printed, never written to the state file.
+- Which server: `--url URL`, else `--dir DIR`, else env `A2A_URL`, else the server started for
+  cwd or its nearest parent, else `http://127.0.0.1:9100`. The RPC endpoint is read from the
+  agent card (`supportedInterfaces[0].url`), not assumed.
+- Token: for a server we started, its own token file. With `--url`/`A2A_URL`:
+  `--token-file PATH`, else env `A2A_TOKEN`, else env `A2A_TOKEN_FILE` (a file holds the bare
+  token or an `export A2A_TOKEN=…` line). Never printed, never written to the session file.
 - `--edn`: print one EDN map instead of plain text (for scripts and coding agents).
 - `--timeout SECS`: HTTP timeout for `send`, default 900.
 
@@ -74,7 +79,7 @@ Common options:
 - `test/`: unit tests on [fixtures/](fixtures/) and an integration test against a fake A2A
   server (http-kit), so `bb test` needs no model.
 
-## Starting Swival per directory (proposal)
+## Starting Swival per directory
 
 One `swival --serve` has one base dir: every session on it works there, `swival.toml` comes from
 there, and nono confines the agent to it. So the directory is the security boundary and picks
@@ -88,7 +93,13 @@ subdirectory can widen access to the whole repo.
 - It records `{dir → url, port, pid, token-file, log}` in the state dir.
 - Other commands find the server from cwd: the recorded dir that is cwd or its nearest
   ancestor (like `.nrepl-port` discovery). `--dir DIR` or `--url` overrides.
-- `a2a stop [DIR]`, `a2a servers` (with live/dead check by pid + card).
+- `a2a stop [DIR]`, `a2a ls` (status per server: running / not responding / dead).
+- Sessions of a started server are keyed by its dir, not its URL, so after a restart on a new
+  port the session-lost check still fires.
+- Refuses `/`, `$HOME`, and any dir containing the state dir (the token would be inside the
+  agent's reach).
+- Known limit: Swival 1.9.7 takes the token only as `--serve-auth-token`, so it shows in `ps`
+  to other local users. Fine on a single-user Mac; worth an upstream request (env var or file).
 - Model settings (provider, base URL, model, max context) from `~/.config/bb-a2a/config.edn`,
   overridable by flags; extra Swival args after `--`.
 - Isolation (own checkout on a work branch) is the orchestrator's job, not `a2a`'s: Claude
@@ -130,10 +141,12 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
   like `nrepl-direct --output edn`?
 - Default session name `default` when `-s` is omitted, or require `-s`?
 - `send --async` in v1, or after the basics are in use?
-- Add `a2a start/stop/servers` with server lookup from cwd (see "Starting Swival per
-  directory")? Isolation stays a recipe the orchestrator runs (proposal), not an `a2a` flag?
+- Isolation stays a recipe the orchestrator runs (proposal), not an `a2a` flag?
+- Ask Swival to accept the serve token from an env var or file (so it's not in `ps`)?
 
 ## Decisions
 
 - 2026-12-02 — Start daemon-less (RESULTS.md, Answer 6): blocking requests survive disconnect,
   and there is no text streaming to lose.
+- 2026-12-02 — Build `a2a start/stop/ls`, one server per work dir, found from cwd: the dir is the
+  sandbox boundary, so it should pick the server. `ls`, not `servers`/`list` (Frank: either).

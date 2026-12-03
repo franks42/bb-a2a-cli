@@ -1,6 +1,7 @@
 (ns bb-a2a-cli.cli-test
   "Runs the CLI against a fake A2A server that mimics Swival 1.9.7 (docs/RESULTS.md)."
   (:require [bb-a2a-cli.main :as main]
+            [bb-a2a-cli.servers :as servers]
             [bb-a2a-cli.sessions :as sessions]
             [babashka.fs :as fs]
             [cheshire.core :as json]
@@ -175,3 +176,72 @@
           code (binding [*err* err] (main/run ["card" "--url" "http://127.0.0.1:1"]))]
       (is (= 1 code))
       (is (re-find #"connect" (str err))))))
+
+;; -----------------------------------------------------------------------------
+;; start / stop / ls with a fake swival executable
+;; -----------------------------------------------------------------------------
+
+(defn- fake-swival! []
+  (let [script (str @tmp "/swival")]
+    (spit script (str "#!/bin/sh\nexec bb " (fs/absolutize "test/fake/swival.clj") " \"$@\"\n"))
+    (fs/set-posix-file-permissions script "rwx------")
+    script))
+
+(defn- in-dir
+  "Run the CLI as if cwd were DIR (fs/cwd reads user.dir)."
+  [dir & args]
+  (let [old (System/getProperty "user.dir")]
+    (System/setProperty "user.dir" (str dir))
+    (try
+      (let [err (java.io.StringWriter.)
+            exit (atom nil)
+            out (with-out-str (binding [*err* err] (reset! exit (main/run args))))]
+        {:exit @exit :out out :err (str err)})
+      (finally (System/setProperty "user.dir" old)))))
+
+(deftest server-lifecycle
+  (let [cfg-dir (str @tmp "/config")
+        work (str (fs/create-dirs (str @tmp "/work/proj")))
+        sub (str (fs/create-dirs (str work "/src/deep")))
+        other (str (fs/create-dirs (str @tmp "/work/other")))
+        swival (fake-swival!)
+        start (fn [dir & more] (apply in-dir dir "start" "--edn" "--model" "m1" "--network" "provider-only"
+                                      (concat more)))]
+    (fs/create-dirs (str cfg-dir "/bb-a2a"))
+    (spit (str cfg-dir "/bb-a2a/config.edn") (pr-str {:swival swival}))
+    (with-redefs [bb-a2a-cli.servers/config-file (constantly (str cfg-dir "/bb-a2a/config.edn"))]
+      (testing "start in cwd; extra args after --"
+        (let [r (start work "--" "--extra-flag")
+              rec (edn-out r)]
+          (is (= 0 (:exit r)) (:err r))
+          (is (= (servers/canonical work) (:dir rec)))
+          (is (false? (:already-running rec)))
+          (is (nil? (:token-file rec)) "token file path not printed")))
+      (testing "second start is a no-op"
+        (is (true? (:already-running (edn-out (start work))))))
+      (testing "send from a subdirectory finds the server; it runs in the work dir"
+        (let [r (in-dir sub "send" "-s" "w" "--new" "where are you?")
+              canon (servers/canonical work)]
+          (is (= 0 (:exit r)) (:err r))
+          (is (= (str "cwd=" canon " base-dir=" canon " network=provider-only model=m1 extra=--extra-flag\n")
+                 (:out r)))))
+      (testing "sessions are keyed by the work dir"
+        (is (contains? (sessions/load-all) (servers/canonical work))))
+      (testing "no server for another dir: falls back to the default URL"
+        (is (= 1 (:exit (in-dir other "send" "--url" "http://127.0.0.1:1" "hi")))))
+      (testing "ls shows it running"
+        (let [[row] (edn-out (in-dir other "ls" "--edn"))]
+          (is (= "running" (:status row)))))
+      (testing "stop via --dir; then ls is empty and the token file is gone"
+        (let [token-file (:token-file (get (servers/load-all) (servers/canonical work)))
+              r (in-dir other "stop" "--dir" work "--edn")]
+          (is (= "stopped" (:outcome (edn-out r))))
+          (is (not (fs/exists? token-file)))
+          (is (= [] (edn-out (in-dir other "ls" "--edn"))))))
+      (testing "refuses $HOME and dirs containing the state dir"
+        (is (= 1 (:exit (in-dir other "start" "--model" "m" (str (fs/home))))))
+        (is (= 1 (:exit (in-dir other "start" "--model" "m" @tmp)))))
+      (testing "a server that exits at startup reports its log"
+        (let [r (in-dir other "start" "--model" "m" other "--" "--fail-start")]
+          (is (= 1 (:exit r)))
+          (is (re-find #"refusing to start" (:err r))))))))
