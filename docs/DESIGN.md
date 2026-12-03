@@ -167,6 +167,11 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
 - Does Swival re-read `swival.toml` per task? The agent can write the base dir, so if it does,
   the agent could widen its own allowlist (from the Swival review). To check before relying on
   the allowlist.
+  - Checked 2026-12-02 (Swival 1.9.7, source and live): no re-read, it's loaded once at
+    startup; the agent's file tools refuse to write `swival.toml`. Allowed commands that can
+    write files are not covered by that guard (details sent privately to the Swival
+    maintainer). Proposal: `start` records a hash of `swival.toml` and refuses or warns when
+    it changed since the last start. Rechecked 2026-12-03 on Swival 1.9.8: unchanged.
 
 ## Decisions
 
