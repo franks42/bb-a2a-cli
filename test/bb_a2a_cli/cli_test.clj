@@ -181,6 +181,10 @@
   (let [r (a2a "send" "-s" "gone" "--edn" "still there?")]
     (is (= 3 (:exit r)))
     (is (= :session-lost (get-in (edn-out r) [:error :code]))))
+  (testing "tasks reports the lost session too, instead of an empty list"
+    (let [r (a2a "tasks" "-s" "gone" "--edn")]
+      (is (= 3 (:exit r)))
+      (is (= :session-lost (get-in (edn-out r) [:error :code])))))
   (is (= 0 (:exit (a2a "send" "-s" "gone" "--new" "fresh start")))))
 
 (deftest errors
@@ -199,6 +203,19 @@
   (testing "unknown command and missing session"
     (is (= 1 (:exit (a2a "frobnicate"))))
     (is (= 1 (:exit (a2a "tasks" "-s" "never-used")))))
+  (testing "unknown option is an error, not silently ignored"
+    (let [r (a2a "send" "--sesion" "x" "hi")]
+      (is (= 1 (:exit r)))
+      (is (re-find #"(?i)unknown option" (:err r)))))
+  (testing "damaged state file → one-line error naming it, no stack trace"
+    (let [f (sessions/state-file)
+          saved (slurp f)]
+      (spit f "{:oops")
+      (try
+        (let [r (a2a "sessions")]
+          (is (= 1 (:exit r)))
+          (is (re-find #"can't read .*sessions.edn" (:err r))))
+        (finally (spit f saved)))))
   (testing "nothing listening → connect error"
     (let [err (java.io.StringWriter.)
           code (binding [*err* err] (main/run ["card" "--url" "http://127.0.0.1:1"]))]
@@ -237,6 +254,7 @@
                                       (concat more)))]
     (fs/create-dirs (str cfg-dir "/bb-a2a"))
     (spit (str cfg-dir "/bb-a2a/config.edn") (pr-str {:swival swival}))
+    (spit (str work "/swival.toml") "commands = [\"ls\", \"cat\"]\n")
     (with-redefs [bb-a2a-cli.servers/config-file (constantly (str cfg-dir "/bb-a2a/config.edn"))]
       (testing "start in cwd; extra args after --"
         (let [r (start work "--" "--extra-flag")
@@ -244,6 +262,7 @@
           (is (= 0 (:exit r)) (:err r))
           (is (= (servers/canonical work) (:dir rec)))
           (is (false? (:already-running rec)))
+          (is (= :list (:commands rec)))
           (is (nil? (:token-file rec)) "token file path not printed")))
       (testing "second start is a no-op"
         (is (true? (:already-running (edn-out (start work))))))
@@ -266,10 +285,75 @@
           (is (= "stopped" (:outcome (edn-out r))))
           (is (not (fs/exists? token-file)))
           (is (= [] (edn-out (in-dir other "ls" "--edn"))))))
-      (testing "refuses $HOME and dirs containing the state dir"
-        (is (= 1 (:exit (in-dir other "start" "--model" "m" (str (fs/home))))))
-        (is (= 1 (:exit (in-dir other "start" "--model" "m" @tmp)))))
+      (testing "refuses $HOME, its parents, and dirs containing the state dir"
+        (doseq [d [(str (fs/home)) (str (fs/parent (fs/home))) "/" @tmp]]
+          (let [r (in-dir other "start" "--model" "m" "--allow-all-commands" d)]
+            (is (= 1 (:exit r)) d)
+            (is (re-find #"refusing to serve" (:err r)) d)))
+        (is (empty? (servers/load-all))))
+      (testing "refuses a dir without a swival.toml allowlist"
+        (let [r (in-dir other "start" "--model" "m" other)]
+          (is (= 1 (:exit r)))
+          (is (re-find #"no command allowlist" (:err r)))))
+      (testing "DIR after -- is a usage error, not a swival arg"
+        (let [r (in-dir other "start" "--model" "m" "--" other)]
+          (is (= 1 (:exit r)))
+          (is (re-find #"DIR goes before --" (:err r)))))
+      (testing "a nil setting is a clean error, not an NPE"
+        (spit (str cfg-dir "/bb-a2a/config.edn") (pr-str {:swival swival :provider nil}))
+        (let [r (in-dir other "start" "--model" "m" "--allow-all-commands" other)]
+          (is (= 1 (:exit r)))
+          (is (re-find #"no provider" (:err r))))
+        (spit (str cfg-dir "/bb-a2a/config.edn") (pr-str {:swival swival})))
       (testing "a server that exits at startup reports its log"
-        (let [r (in-dir other "start" "--model" "m" other "--" "--fail-start")]
+        (let [r (in-dir other "start" "--model" "m" "--allow-all-commands" other "--" "--fail-start")]
           (is (= 1 (:exit r)))
           (is (re-find #"refusing to start" (:err r))))))))
+
+;; -----------------------------------------------------------------------------
+;; stop only forgets a server it knows is gone
+;; -----------------------------------------------------------------------------
+
+(deftest process-check-and-stop
+  (testing "process-check: a live non-swival pid is :other, a dead one :gone"
+    (is (= :other (servers/process-check (.pid (java.lang.ProcessHandle/current)) 1)))
+    (let [p (.start (ProcessBuilder. ^java.util.List ["true"]))]
+      (.waitFor p)
+      (is (= :gone (servers/process-check (.pid p) 1)))))
+  (let [dir "/no/such/dir"
+        token-file (str @tmp "/stop-test.token")
+        rec {:pid (.pid (java.lang.ProcessHandle/current)) :port 1 :token-file token-file}
+        setup! (fn []
+                 (spit token-file "t")
+                 (#'servers/save-all! (assoc (servers/load-all) dir rec)))]
+    (testing "a pid that can't be identified is not killed, and the record stays"
+      (setup!)
+      (with-redefs [servers/process-check (constantly :unknown)]
+        (let [{:keys [kept? outcome]} (servers/stop! dir)]
+          (is kept?)
+          (is (re-find #"not killed" outcome))
+          (is (fs/exists? token-file))
+          (is (contains? (servers/load-all) dir)))))
+    (testing "a recycled pid (another process) means ours is gone: clean up, kill nothing"
+      (let [{:keys [kept?]} (servers/stop! dir)]
+        (is (not kept?))
+        (is (not (fs/exists? token-file)))
+        (is (not (contains? (servers/load-all) dir)))))))
+
+;; -----------------------------------------------------------------------------
+;; concurrent processes don't lose session records
+;; -----------------------------------------------------------------------------
+
+(deftest concurrent-session-updates
+  (let [state (str @tmp "/concurrent")
+        n 8
+        script (str "(require 'bb-a2a-cli.sessions)"
+                    "(bb-a2a-cli.sessions/update! bb-a2a-cli.sessions/record \"srv\" (first *command-line-args*) \"ctx\" nil) nil")
+        procs (doall (for [i (range n)]
+                       (-> (ProcessBuilder. ^java.util.List ["bb" "-cp" "src" "-e" script (str "s" i)])
+                           (doto (-> .environment (.put "A2A_STATE_DIR" state)))
+                           (.inheritIO)
+                           (.start))))]
+    (is (every? zero? (map #(.waitFor %) procs)))
+    (is (= (set (map #(str "s" %) (range n)))
+           (set (keys (get (sessions/load-all (str state "/sessions.edn")) "srv")))))))

@@ -58,7 +58,7 @@ Common options:
 
 - **Session lost (T8):** Swival silently accepts an unknown `contextId` as a new session. Before
   sending on a session that has a recorded task, `send` runs `ListTasks`; an empty list means
-  the server restarted, so exit 3 and suggest `--new`.
+  the server restarted, so exit 3 and suggest `--new`. `tasks` does the same check.
 - **Timeout (T7b):** a blocking request that times out on our side keeps running on the
   server. Say so and point at `a2a tasks`.
 - **Client-generated `contextId`:** a new session gets a `contextId` made by `a2a` and recorded
@@ -100,12 +100,20 @@ subdirectory can widen access to the whole repo.
 - `a2a stop [DIR]`, `a2a ls` (status per server: running / not responding / dead).
 - Sessions of a started server are keyed by its dir, not its URL, so after a restart on a new
   port the session-lost check still fires.
-- Refuses `/`, `$HOME`, and any dir containing the state dir (the token would be inside the
-  agent's reach).
+- Refuses `/`, `$HOME` or any parent of it, and any dir containing the state dir (the token
+  would be inside the agent's reach).
+- Refuses a dir whose `swival.toml` has no `commands` allowlist: Swival 1.9.7 then allows
+  every command. `--allow-all-commands` (or `:allow-all-commands true` in config) overrides;
+  `start` prints which applies. The check reads lines, not TOML.
+- `stop` kills Swival and then any leftover descendants (agent commands under nono). It drops
+  the record and token only when the server is known to be gone; a pid whose command line
+  can't be read is not killed, and the record stays.
+- Session and server files are updated under a file lock, and `start` holds a per-dir lock,
+  so parallel `a2a` calls don't lose records or start two servers for one dir.
 - Known limit: Swival 1.9.7 takes the token only as `--serve-auth-token`, so it shows in `ps`
   to other local users. Fine on a single-user Mac; worth an upstream request (env var or file).
 - Model settings (provider, base URL, model, max context) from `~/.config/bb-a2a/config.edn`,
-  overridable by flags; extra Swival args after `--`.
+  overridable by flags; extra Swival args after `--` (DIR goes before `--`).
 - Isolation (own checkout on a work branch) is the orchestrator's job, not `a2a`'s: Claude
   knows which branch, task name and whether isolation is needed at all. `a2a start WS` just
   takes the directory. A branch alone isn't enough: one directory has one checkout.
@@ -118,7 +126,7 @@ subdirectory can widen access to the whole repo.
   - After Swival has worked in WS, don't run git *inside* WS outside the sandbox (e.g.
     `git -C "$WS" status`): its `.git/config` is agent-written and can name commands git
     will run (`core.fsmonitor`, hooks). Fetch from PROJ instead.
-  - Recipe (put in README):
+  - Recipe (also in README):
 
 ```bash
 PROJ=$PWD; WS=~/tmp/a2a-work/$(basename "$PROJ")-TASK
@@ -156,6 +164,9 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
     `net_blocked`, allowed domains/commands), and `nono why --self --path P --op read|write`
     or `--host H --port N` answers ALLOWED/DENIED with the reason. `a2a start` could build the
     brief from it.
+- Does Swival re-read `swival.toml` per task? The agent can write the base dir, so if it does,
+  the agent could widen its own allowlist (from the Swival review). To check before relying on
+  the allowlist.
 
 ## Decisions
 
@@ -165,3 +176,7 @@ git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or dro
   sandbox boundary, so it should pick the server. `ls`, not `servers`/`list` (Frank: either).
 - 2026-12-02 — Generate the `contextId` client-side and record it before sending: a long
   blocking review was invisible to `a2a tasks` until it finished.
+- 2026-12-02 — `start` requires a `swival.toml` allowlist unless `--allow-all-commands`: without
+  one Swival allows every command, silently (Swival review #1).
+- 2026-12-02 — Unknown options are an error: a typo like `--sesion` silently used the `default`
+  session (Swival review #7).

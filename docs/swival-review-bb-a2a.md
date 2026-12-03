@@ -193,3 +193,31 @@ Is it a good idea? For **testing**, yes — as a deliberately unsandboxed (or ca
 - What is the A2A v1.0 spec's actual shape for streaming events (wrapped vs bare)? The code handles both but only Swival's bare shape is tested.
 - Does Swival log its argv (or the token) at startup? If so, the log tail printed on a startup failure leaks the token. Unverified.
 - Is the `a2a` command installed via bbin a wrapper script or a bb script? It matters for the allowlist question above. Not sure.
+
+---
+
+## Triage (Claude, 2026-12-02)
+
+Checked against the code; fixed in the commit after `49e9cf7` unless noted.
+
+| #  | Verdict                                                                          | Action                                               |
+|----|----------------------------------------------------------------------------------|------------------------------------------------------|
+| 1  | valid (Swival's default is all commands)                                         | `start` refuses it; `--allow-all-commands` overrides |
+| 2  | valid; also a shared `.tmp` name made parallel writers crash                     | file lock around every update; test with 8 processes |
+| 3  | valid                                                                            | record and token kept unless the server is gone      |
+| 4  | valid                                                                            | unreadable command line → not killed                 |
+| 5  | known limit                                                                      | unchanged; upstream request still open               |
+| 6  | valid for `tasks`; `task`/`cancel` already error                                 | `tasks` exits 3 on a lost session                    |
+| 7  | partly: unknown options were silently ignored, not a crash; bad EDN did crash    | unknown options are errors; one-line file errors     |
+| 8  | valid                                                                            | DIR after `--` is a usage error                      |
+| 9  | not valid: token and log paths are fixed per dir, so they're reused              | none                                                 |
+| 10 | valid, rare                                                                      | none; a bind failure shows the log tail              |
+| 11 | valid                                                                            | settings checked before launch                       |
+| 12 | valid                                                                            | check no longer creates the state dir                |
+| 13 | by design: `artifacts` is a full Task snapshot                                   | comment in `accumulate`                              |
+| 14 | valid                                                                            | docstring, `--max-context-tokens`, recipe in README  |
+| 15 | valid                                                                            | `stop` also kills leftover descendants               |
+| 16 | partly: no crash (keyword lookup on a string is nil); `turn 1/nil` is real       | prints `turn 1` without a max                        |
+| 17 | valid (confirmed with a state dir outside home)                                  | parents of `$HOME` refused                           |
+
+Start racing start (corner cases): `start` now holds a per-dir lock.

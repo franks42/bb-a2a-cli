@@ -35,8 +35,10 @@ Options:
       --dir DIR        Use the server started for DIR
       --url URL        Use the server at URL
       --token-file F   With --url: file with the bearer token (else env A2A_TOKEN / A2A_TOKEN_FILE)
-      --model M, --base-url U, --provider P, --network N
+      --model M, --base-url U, --provider P, --network N, --max-context-tokens N
                        start: model settings (defaults from ~/.config/bb-a2a/config.edn)
+      --allow-all-commands
+                       start: run even if DIR/swival.toml has no `commands` allowlist
       --timeout SECS   HTTP timeout for send (default 900); the task keeps running after it
   -q, --quiet          send --stream: no progress output
 
@@ -57,6 +59,8 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
    :base-url {}
    :provider {}
    :network {}
+   :max-context-tokens {:coerce :long}
+   :allow-all-commands {:coerce :boolean}
    :token-file {}
    :timeout {:coerce :long :default 900}
    :help {:alias :h :coerce :boolean}})
@@ -64,13 +68,14 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
 (defn parse-args
   "Options may appear anywhere (babashka.cli stops at the first positional);
   everything after `--` is positional, and also kept apart as (:after-dashdash opts)
-  for `start`, which passes it to swival. Returns {:opts :args}."
+  for `start`, which passes it to swival. Unknown options are an error (a typo like
+  --sesion would otherwise silently use the default session). Returns {:opts :args}."
   [argv]
   (let [[before after] (split-with #(not= "--" %) argv)
         no-defaults (update-vals spec #(dissoc % :default))
         defaults (into {} (keep (fn [[k v]] (when (contains? v :default) [k (:default v)]))) spec)]
     (loop [argv before opts {} pos []]
-      (let [{o :opts a :args} (cli/parse-args argv {:spec no-defaults})
+      (let [{o :opts a :args} (cli/parse-args argv {:spec no-defaults :restrict true})
             opts (merge opts o)]
         (if (empty? a)
           {:opts (assoc (merge defaults opts) :after-dashdash (vec (rest after)))
@@ -171,7 +176,7 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
     (let [{:keys [type tool turn max_turns elapsed idle]} (:metadata ev)
           state (get-in ev [:status :state])]
       (case type
-        "progress" (eprintln (format "· turn %s/%s" turn max_turns))
+        "progress" (eprintln (str "· turn " turn (when max_turns (str "/" max_turns))))
         "tool_start" (eprintln (str "→ " tool))
         "tool_finish" (eprintln (format "✓ %s (%.2fs)" tool (double (or elapsed 0))))
         "heartbeat" (eprintln (format "… waiting on model (%ss idle)" idle))
@@ -185,16 +190,19 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
       (seq args) (str/join " " args)
       :else (fail! opts :usage "send needs TEXT (or - to read stdin)"))))
 
+(defn- session-lost! [opts name context-id]
+  (fail! opts :session-lost
+         (str "session '" name "' is gone (server restarted?). "
+              "Use --new to start a fresh context, or 'a2a forget " name "'.")
+         {:session name :context-id context-id}))
+
 (defn- check-session-alive!
   "Swival silently starts a new session for an unknown contextId (RESULTS T8).
   If we ran a task in this context before and the server lists none, it restarted."
   [opts conn name {:keys [context-id last-task-id]}]
   (when (and context-id last-task-id
              (empty? (client/list-tasks conn context-id)))
-    (fail! opts :session-lost
-           (str "session '" name "' is gone (server restarted?). "
-                "Use --new to start a fresh context, or 'a2a forget " name "'.")
-           {:session name :context-id context-id})))
+    (session-lost! opts name context-id)))
 
 (defn cmd-send [opts args]
   (let [text (read-text opts args)
@@ -244,14 +252,15 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
                              " (if it hit the turn cap, send \"continue\" to resume)"))))))
     (when (not= "completed" (:state result)) (exit! 2))))
 
-(defn- session-context! [opts conn]
-  (let [name (:session opts)]
-    (or (:context-id (sessions/lookup (sessions/load-all) (:server conn) name))
-        (fail! opts :usage (str "no session '" name "' for " (:server conn))))))
-
 (defn cmd-tasks [opts _]
   (let [conn (connect opts)
-        tasks (client/list-tasks conn (session-context! opts conn))
+        name (:session opts)
+        {:keys [context-id last-task-id]} (sessions/lookup (sessions/load-all) (:server conn) name)
+        _ (when-not context-id (fail! opts :usage (str "no session '" name "' for " (:server conn))))
+        tasks (client/list-tasks conn context-id)
+        ;; Same check as send: an empty list for a context that ran a task means the
+        ;; server forgot it; don't print an empty list as if all were well.
+        _ (when (and last-task-id (empty? tasks)) (session-lost! opts name context-id))
         rows (map client/task-summary tasks)]
     (if (:edn opts)
       (emit-edn (vec rows))
@@ -311,16 +320,25 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
   (let [extra (:after-dashdash opts)
         dirs (drop-last (count extra) args)
         _ (when (next dirs) (fail! opts :usage "start takes one DIR; swival args go after --"))
+        _ (when (and (empty? dirs) (seq extra) (not (str/starts-with? (first extra) "-")))
+            (fail! opts :usage (str "DIR goes before --: a2a start DIR -- SWIVAL-ARGS (got '"
+                                    (first extra) "' after --)")))
         dir (or (first dirs) (str (fs/cwd)))
         cfg (merge (servers/load-config)
-                   (select-keys opts [:model :base-url :provider :network]))
+                   (select-keys opts [:model :base-url :provider :network :max-context-tokens
+                                      :allow-all-commands]))
         cfg (update cfg :extra-args into extra)
         {:keys [dir record already?]} (servers/start! dir cfg)]
     (if (:edn opts)
       (emit-edn (assoc (public-record dir record) :already-running already?))
       (println (str (if already? "already running: " "started: ") dir "\n"
                     "  url " (:url record) "  pid " (:pid record) "  model " (:model record) "\n"
-                    "  log " (:log record))))))
+                    "  commands " (case (:commands record)
+                                    :list "allowlist from swival.toml"
+                                    :all "ALL (swival.toml says so)"
+                                    :none "ALL (no allowlist; --allow-all-commands)"
+                                    "?")
+                    "\n  log " (:log record))))))
 
 (defn- managed-dir!
   "Recorded server dir for --dir / DIR / cwd."
@@ -330,10 +348,11 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
         (fail! opts :usage (str "no server started for " (servers/canonical d))))))
 
 (defn cmd-stop [opts args]
-  (let [{:keys [dir outcome]} (servers/stop! (managed-dir! opts args))]
+  (let [{:keys [dir outcome kept?]} (servers/stop! (managed-dir! opts args))]
     (if (:edn opts)
-      (emit-edn {:dir dir :outcome outcome})
-      (println (str outcome ": " dir)))))
+      (emit-edn {:dir dir :outcome outcome :kept-record kept?})
+      (println (str outcome ": " dir)))
+    (when kept? (exit! 1))))
 
 (defn cmd-ls [opts _]
   (let [rows (for [[dir rec] (sort-by key (servers/load-all))]
@@ -361,14 +380,14 @@ Exit codes: 0 ok/completed, 1 error, 2 task not completed, 3 session lost (serve
         (or (:help opts) (nil? cmd) (= "help" cmd)) (do (println usage) 0)
         (nil? f) (do (eprintln (str "a2a: unknown command '" cmd "'\n")) (eprintln usage) 1)
         :else (do (f opts more) 0)))
-    (catch clojure.lang.ExceptionInfo e
+    (catch Exception e
       (let [d (ex-data e)]
-        (cond
-          (::exit d) (::exit d)
-          :else
-          (do (if (some #{"--edn"} args)
-                (emit-edn {:error {:code (or (:code d) :error) :message (ex-message e)}})
-                (eprintln (str "a2a: " (ex-message e))))
+        (or (::exit d)
+            ;; Anything else is a one-line error, never a stack trace.
+            (let [msg (or (ex-message e) (str (.getName (class e))))]
+              (if (some #{"--edn"} args)
+                (emit-edn {:error {:code (or (:code d) :error) :message msg}})
+                (eprintln (str "a2a: " msg)))
               1))))))
 
 (defn -main [& args]

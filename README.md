@@ -33,6 +33,10 @@ a2a stop                                       # stop the server for this dir
 a2a help
 ```
 
+`a2a start` needs a command allowlist in the work dir's `swival.toml` (without one Swival
+allows every command), e.g. `commands = ["ls", "cat", "grep", "git"]`; `--allow-all-commands`
+overrides. It refuses `/`, `$HOME` and its parents.
+
 Commands find the server started for the current directory (or its nearest parent). For a
 server you started yourself, use `--url` with `--token-file`, `A2A_TOKEN` or `A2A_TOKEN_FILE`.
 Model defaults go in `~/.config/bb-a2a/config.edn`, e.g.
@@ -42,6 +46,22 @@ Install the `a2a` command with `bbin install io.github.franks42/bb-a2a-cli`, or 
 checkout with `bb --config /path/to/bb-a2a-cli/bb.edn a2a …`.
 State (sessions, server records, tokens, logs) lives in `~/.local/state/bb-a2a/`, never in
 the work directory.
+
+### Letting Swival work on its own branch
+
+Give it a separate clone (not a `git worktree`, whose `.git` points into the project), and
+fetch its branch back from the project; see [docs/DESIGN.md](docs/DESIGN.md) for why.
+
+```bash
+PROJ=$PWD; WS=~/tmp/a2a-work/$(basename "$PROJ")-TASK      # commit first: a clone sees commits only
+git clone --no-local -b "$(git -C "$PROJ" branch --show-current)" "$PROJ" "$WS"
+git -C "$WS" switch -c swival/TASK
+cp "$PROJ/swival.toml" "$WS/" 2>/dev/null                  # or write an allowlist
+a2a start "$WS"                      # ... a2a send ...; a2a stop "$WS"
+git -C "$PROJ" fetch "$WS" swival/TASK:swival/TASK   # review, then merge or drop
+```
+
+After Swival has worked in `$WS`, don't run git inside it: its `.git/config` is agent-written.
 
 ## Tests
 

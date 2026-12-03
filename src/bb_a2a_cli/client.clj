@@ -190,6 +190,8 @@
       status-text (assoc :status-text status-text)
       (:artifact ev) (update :artifact-text append-text
                              (parts-text (get-in ev [:artifact :parts])))
+      ;; :artifacts comes from a whole Task snapshot, which holds every artifact so
+      ;; far: replace, don't append, or streamed artifacts would be counted twice.
       (:artifacts ev) (assoc :artifact-text
                              (some->> (:artifacts ev) (mapcat :parts) parts-text)))))
 

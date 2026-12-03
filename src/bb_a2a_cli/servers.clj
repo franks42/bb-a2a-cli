@@ -2,13 +2,12 @@
   "Start, find and stop `swival --serve` processes, one per work directory.
 
   State (in the state dir, never inside a work dir):
-    servers.edn    {\"/abs/dir\" {:url :port :pid :token-file :log :started}}
+    servers.edn    {\"/abs/dir\" {:url :port :pid :token-file :log :started :commands}}
     tokens/*.token one 0600 file per server
     logs/*.log     server output"
   (:require [babashka.fs :as fs]
             [bb-a2a-cli.client :as client]
             [bb-a2a-cli.sessions :as sessions]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.pprint :as pp]
             [clojure.string :as str]))
@@ -20,9 +19,7 @@
 (defn state-dir [] (str (fs/parent (sessions/state-file))))
 (defn- servers-file [] (str (state-dir) "/servers.edn"))
 
-(defn load-all []
-  (let [f (servers-file)]
-    (if (fs/exists? f) (or (edn/read-string (slurp f)) {}) {})))
+(defn load-all [] (sessions/read-edn-file (servers-file)))
 
 (defn- save-all! [m]
   (let [f (servers-file) tmp (str f ".tmp")]
@@ -31,7 +28,9 @@
     (fs/move tmp f {:replace-existing true :atomic-move true})
     m))
 
-(defn- update-all! [f & args] (save-all! (apply f (load-all) args)))
+(defn- update-all! [f & args]
+  (sessions/call-with-lock (str (servers-file) ".lock")
+                           #(save-all! (apply f (load-all) args))))
 
 (defn read-token [token-file] (str/trim (slurp token-file)))
 
@@ -46,11 +45,25 @@
    :model nil
    :max-context-tokens nil
    :network "provider-only"
-   :extra-args []})
+   :extra-args []
+   :allow-all-commands false})
 
 (defn load-config []
-  (let [f (config-file)]
-    (merge default-config (when (fs/exists? f) (edn/read-string (slurp f))))))
+  (let [f (config-file)
+        m (sessions/read-edn-file f)]
+    (when-not (map? m)
+      (throw (ex-info (str f " must hold one EDN map, e.g. {:model \"...\"}") {:type ::error})))
+    (merge default-config m)))
+
+(defn check-config!
+  "Settings swival can't start without must be non-blank strings (a nil would end up
+  in the argv and crash ProcessBuilder)."
+  [cfg]
+  (doseq [k [:model :swival :provider :base-url]]
+    (let [v (get cfg k)]
+      (when-not (and (string? v) (not (str/blank? v)))
+        (throw (ex-info (str "no " (name k) ": pass --" (name k) " or set " k " in " (config-file))
+                        {:type ::error}))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Lookup
@@ -67,18 +80,30 @@
          (sort-by (comp - count key))
          first)))
 
-(defn- pid-alive? [pid]
-  (boolean (some-> (java.lang.ProcessHandle/of (long pid)) (.orElse nil) (.isAlive))))
+(defn- handle [pid]
+  (some-> (java.lang.ProcessHandle/of (long pid)) (.orElse nil)))
+
+(defn process-check
+  "What PID is now: :gone, :ours (a swival --serve on PORT), :other (the pid was
+  recycled), or :unknown (alive, but its command line can't be read)."
+  [pid port]
+  (let [h (handle pid)]
+    (if-not (and h (.isAlive h))
+      :gone
+      (let [cmd (some-> h .info .commandLine (.orElse nil))]
+        (cond (nil? cmd) :unknown
+              (and (str/includes? cmd "--serve")
+                   (str/includes? cmd (str "--serve-port " port))) :ours
+              :else :other)))))
 
 (defn- card-ok? [url]
   (try (client/fetch-card url :timeout-ms 2000) true
        (catch Exception _ false)))
 
-(defn status [{:keys [pid url]}]
-  (cond
-    (not (pid-alive? pid)) "dead"
-    (card-ok? url) "running"
-    :else "not responding"))
+(defn status [{:keys [pid port url]}]
+  (case (process-check pid port)
+    (:gone :other) "dead"
+    (if (card-ok? url) "running" "not responding")))
 
 ;; -----------------------------------------------------------------------------
 ;; Start / stop
@@ -103,6 +128,17 @@
   (str (str/replace (fs/file-name dir) #"[^A-Za-z0-9._-]" "_")
        "-" (subs (format "%08x" (hash dir)) 0 8)))
 
+(defn allowlist
+  "What DIR/swival.toml says about commands: :list, :all, or :none (no file, or no
+  `commands` key: Swival 1.9.7 then allows every command). Line-based, not a TOML parser."
+  [dir]
+  (let [f (fs/file dir "swival.toml")
+        v (when (fs/exists? f)
+            (some #(second (re-matches #"\s*commands\s*=\s*(.*)" %)) (str/split-lines (slurp f))))]
+    (cond (nil? v) :none
+          (str/starts-with? v "[") :list
+          :else :all)))
+
 (defn swival-command
   "argv for `swival --serve` in DIR. The token is passed on the command line,
   the only way Swival 1.9.7 accepts it."
@@ -117,39 +153,51 @@
       (seq extra-args) (into extra-args))))
 
 (defn unsafe-dir?
-  "Directories we refuse to serve: /, $HOME, and anything containing the state dir."
+  "Directories we refuse to serve: /, $HOME or any parent of it, and anything
+  containing the state dir. DIR is canonical."
   [dir]
-  (let [home (canonical (fs/home))
-        state (canonical (doto (state-dir) fs/create-dirs))]
-    (or (= dir "/") (= dir home)
-        (str/starts-with? (str state "/") (str dir "/")))))
+  (let [holds? (fn [d] (str/starts-with? (str (canonical d) "/") (str dir "/")))]
+    (or (= dir "/") (holds? (fs/home)) (holds? (state-dir)))))
 
 (defn- log-tail [log n]
   (when (fs/exists? log)
     (->> (str/split-lines (slurp log)) (take-last n) (str/join "\n"))))
 
+(declare start-locked!)
+
 (defn start!
   "Start Swival for DIR. Returns {:dir :record :already? bool}, or throws ex-info
-  with {:type ::error}."
+  with {:type ::error}. Holds a per-dir lock, so two starts for one dir can't race."
+  [dir cfg & opts]
+  (let [dir (canonical dir)]
+    (sessions/call-with-lock (str (state-dir) "/locks/" (slug dir) ".lock")
+                             #(apply start-locked! dir cfg opts))))
+
+(defn- start-locked!
   [dir cfg & {:keys [ready-timeout-ms] :or {ready-timeout-ms 60000}}]
-  (let [dir (canonical dir)
-        existing (get (load-all) dir)]
+  (let [existing (get (load-all) dir)
+        commands (allowlist dir)]
     (cond
       (not (fs/directory? dir))
       (throw (ex-info (str "not a directory: " dir) {:type ::error}))
 
       (unsafe-dir? dir)
-      (throw (ex-info (str "refusing to serve " dir ": too broad, or it contains the a2a state dir")
+      (throw (ex-info (str "refusing to serve " dir ": too broad (/, $HOME or a parent of it), "
+                           "or it contains the a2a state dir")
                       {:type ::error}))
 
       (and existing (not= "dead" (status existing)))
       {:dir dir :record existing :already? true}
 
-      (not (:model cfg))
-      (throw (ex-info (str "no model: pass --model or set :model in " (config-file)) {:type ::error}))
+      (and (= :none commands) (not (:allow-all-commands cfg)))
+      (throw (ex-info (str "no command allowlist in " dir "/swival.toml, so swival would allow every "
+                           "command. Add one, e.g.\n  commands = [\"ls\", \"cat\", \"grep\"]\n"
+                           "or pass --allow-all-commands.")
+                      {:type ::error}))
 
       :else
-      (let [port (free-port)
+      (let [_ (check-config! cfg)
+            port (free-port)
             token (new-token)
             id (slug dir)
             token-file (str (state-dir) "/tokens/" id ".token")
@@ -167,7 +215,8 @@
                         (throw (ex-info (str "can't run " (:swival cfg) ": " (ex-message e)) {:type ::error}))))
             url (str "http://127.0.0.1:" port)
             record {:url url :port port :pid (.pid proc) :token-file token-file :log log
-                    :model (:model cfg) :network (:network cfg) :started (sessions/now)}
+                    :model (:model cfg) :network (:network cfg) :commands commands
+                    :started (sessions/now)}
             deadline (+ (System/currentTimeMillis) ready-timeout-ms)]
         (loop []
           (cond
@@ -190,30 +239,38 @@
 
             :else (do (Thread/sleep 250) (recur))))))))
 
-(defn- swival-pid?
-  "Guard against a recycled pid: the process must be our swival --serve on PORT."
-  [pid port]
-  (let [h (some-> (java.lang.ProcessHandle/of (long pid)) (.orElse nil))
-        cmd (some-> h .info .commandLine (.orElse nil))]
-    (and h (.isAlive h)
-         ;; commandLine can be unavailable; then trust the port being ours.
-         (or (nil? cmd) (and (str/includes? cmd "--serve")
-                             (str/includes? cmd (str "--serve-port " port)))))))
+(defn- wait-exit [h secs]
+  (try (.get (.onExit h) secs java.util.concurrent.TimeUnit/SECONDS) true
+       (catch java.util.concurrent.TimeoutException _ false)))
+
+(defn- kill-tree!
+  "SIGTERM swival, then its leftover descendants (agent commands under nono); force
+  whatever is still alive after a grace period. True if swival is gone."
+  [h]
+  (let [kids (vec (.toArray (.descendants h)))]
+    (.destroy h)
+    (when-not (wait-exit h 10) (.destroyForcibly h) (wait-exit h 5))
+    (doseq [k kids :when (.isAlive k)] (.destroy k))
+    (doseq [k kids :when (and (.isAlive k) (not (wait-exit k 2)))] (.destroyForcibly k))
+    (not (.isAlive h))))
 
 (defn stop!
-  "Stop the server recorded for DIR (exact key). Returns the record and how it ended."
+  "Stop the server recorded for DIR (exact key). Returns {:dir :record :outcome :kept?}.
+  The record and token are removed only when the server is known to be gone; else
+  they stay, so `a2a ls` still shows it."
   [dir]
   (let [rec (get (load-all) dir)
         {:keys [pid port token-file]} rec
-        h (some-> (java.lang.ProcessHandle/of (long pid)) (.orElse nil))
-        outcome (cond
-                  (not (and h (.isAlive h))) "was not running"
-                  (not (swival-pid? pid port)) "pid now belongs to another process; not killed"
-                  :else (do (.destroy h)
-                            (when-not (try (.get (.onExit h) 10 java.util.concurrent.TimeUnit/SECONDS) true
-                                           (catch java.util.concurrent.TimeoutException _ false))
-                              (.destroyForcibly h))
-                            "stopped"))]
-    (fs/delete-if-exists token-file)
-    (update-all! dissoc dir)
-    {:dir dir :record rec :outcome outcome}))
+        [outcome gone?]
+        (case (process-check pid port)
+          :gone ["was not running" true]
+          :other ["was not running (its pid now belongs to another process)" true]
+          :unknown [(str "can't identify pid " pid " (command line unreadable), so not killed; "
+                         "kill it yourself, then run a2a stop again") false]
+          :ours (if (kill-tree! (handle pid))
+                  ["stopped" true]
+                  [(str "pid " pid " is still running after SIGKILL") false]))]
+    (when gone?
+      (fs/delete-if-exists token-file)
+      (update-all! dissoc dir))
+    {:dir dir :record rec :outcome outcome :kept? (not gone?)}))
